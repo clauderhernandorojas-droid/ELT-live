@@ -2178,9 +2178,12 @@
 
     let isClickingHostSlide = false;
     // Navegación infalible en el deck del Host (soporte a botones internos, métodos JS, synthetic events y actualización inmediata)
+    let lastHostSlideNavTs = 0;
     function clickButtonInHost(type) {
-      if (isClickingHostSlide) return;
+      const nowNavTs = Date.now();
+      if (isClickingHostSlide || (nowNavTs - lastHostSlideNavTs < 180)) return;
       if (!hostFrame) return;
+      lastHostSlideNavTs = nowNavTs;
       isClickingHostSlide = true;
       try {
         const isNext = (type === 'NEXT');
@@ -3179,15 +3182,17 @@
               if (!isTyping) {
                 if (e.key === 'ArrowRight' || e.key === 'PageDown') {
                   e.preventDefault();
+                  e.stopImmediatePropagation();
                   clickButtonInHost('NEXT');
                 } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
                   e.preventDefault();
+                  e.stopImmediatePropagation();
                   clickButtonInHost('PREV');
                 }
               }
               setTimeout(checkHostSlideChange, 40);
               setTimeout(checkHostSlideChange, 150);
-            });
+            }, true);
           });
 
           // Enganchar además cualquier sub-iframe (#viewer) cuando termine de cargar
@@ -14859,10 +14864,6 @@ btnMinimizeVideoStrip?.addEventListener('click', (e) => {
     // Controles de la Barra Inferior de Reunión y Navegación (#zmBottomMeetingBar)
     const prevSlideBtn = document.getElementById('bottomPrevSlideBtn');
     if (prevSlideBtn) {
-      prevSlideBtn.onclick = (e) => {
-        if (e) { e.preventDefault(); e.stopPropagation(); }
-        clickButtonInHost('PREV');
-      };
       prevSlideBtn.addEventListener('click', (e) => {
         if (e) { e.preventDefault(); e.stopPropagation(); }
         clickButtonInHost('PREV');
@@ -14871,10 +14872,6 @@ btnMinimizeVideoStrip?.addEventListener('click', (e) => {
 
     const nextSlideBtn = document.getElementById('bottomNextSlideBtn');
     if (nextSlideBtn) {
-      nextSlideBtn.onclick = (e) => {
-        if (e) { e.preventDefault(); e.stopPropagation(); }
-        clickButtonInHost('NEXT');
-      };
       nextSlideBtn.addEventListener('click', (e) => {
         if (e) { e.preventDefault(); e.stopPropagation(); }
         clickButtonInHost('NEXT');

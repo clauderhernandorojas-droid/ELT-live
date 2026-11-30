@@ -10623,9 +10623,9 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           audioCaptureDefaults: {
             echoCancellation: true,
             noiseSuppression: true,
-            autoGainControl: true,
+            autoGainControl: false,
             channelCount: 1,
-            sampleRate: 48000
+            sampleRate: { ideal: 48000 }
           },
           publishDefaults: {
             dtx: false,
@@ -10819,16 +10819,13 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       }
 
       try {
-        const isRawWebRTCMode = localStorage.getItem('elt_pref_dsp_mode') !== 'dsp';
-        const useBrowserNs = isRawWebRTCMode ? true : (localStorage.getItem('elt_pref_noise_suppression') === 'true');
         const newStream = await navigator.mediaDevices.getUserMedia({
           audio: {
             deviceId: { ideal: deviceId },
             echoCancellation: true,
-            noiseSuppression: useBrowserNs,
-            autoGainControl: isRawWebRTCMode ? true : false,
-            voiceIsolation: false,
-            channelCount: { ideal: 1 },
+            noiseSuppression: true,
+            autoGainControl: false,
+            channelCount: 1,
             sampleRate: { ideal: 48000 }
           },
           video: false
@@ -12055,14 +12052,11 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           videoConstraints.deviceId = { ideal: savedCamId };
         }
 
-        const isRawWebRTCMode = localStorage.getItem('elt_pref_dsp_mode') !== 'dsp';
-        const useBrowserNs = isRawWebRTCMode ? true : (localStorage.getItem('elt_pref_noise_suppression') === 'true');
         const audioConstraints = {
           echoCancellation: true,
-          noiseSuppression: useBrowserNs,
-          autoGainControl: isRawWebRTCMode ? true : false,
-          voiceIsolation: false,
-          channelCount: { ideal: 1 },
+          noiseSuppression: true,
+          autoGainControl: false,
+          channelCount: 1,
           sampleRate: { ideal: 48000 }
         };
         if (savedMicId) {
@@ -12994,7 +12988,13 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
                 let micStream = null;
                 try {
                   micStream = await navigator.mediaDevices.getUserMedia({
-                    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+                    audio: {
+                      echoCancellation: true,
+                      noiseSuppression: true,
+                      autoGainControl: false,
+                      channelCount: 1,
+                      sampleRate: { ideal: 48000 }
+                    }
                   });
                 } catch (micErr1) {
                   micStream = await navigator.mediaDevices.getUserMedia({ audio: true });

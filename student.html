@@ -1573,8 +1573,49 @@
       } catch (e) {}
     }
 
+    let currentStudentLessonTheme = 'night';
+
+    function applyStudentThemeToDoc(doc, mode) {
+      if (!doc || !doc.body) return;
+      const isDay = mode === 'day';
+      try {
+        doc.body.classList.toggle('day-mode', isDay);
+        if (doc.documentElement && doc.documentElement.hasAttribute('data-theme')) {
+          doc.documentElement.setAttribute('data-theme', isDay ? 'light' : 'dark');
+        }
+        if (doc.body.hasAttribute('data-theme')) {
+          doc.body.setAttribute('data-theme', isDay ? 'light' : 'dark');
+        }
+        const deckBtn = doc.getElementById('btn-theme-toggle');
+        if (deckBtn) {
+          deckBtn.textContent = isDay ? '🌙 Modo Noche' : '☀️ Modo Día';
+        }
+        if (doc.defaultView && doc.defaultView.localStorage) {
+          doc.defaultView.localStorage.setItem('elt_deck_theme', isDay ? 'day' : 'night');
+        }
+      } catch (e) {}
+    }
+
+    function applyStudentLessonTheme(mode) {
+      if (mode !== 'day' && mode !== 'night') return;
+      currentStudentLessonTheme = mode;
+      try { localStorage.setItem('elt_deck_theme', mode); } catch (e) {}
+      try {
+        const rootDoc = studentFrame ? (studentFrame.contentDocument || (studentFrame.contentWindow && studentFrame.contentWindow.document)) : null;
+        if (!rootDoc) return;
+        applyStudentThemeToDoc(rootDoc, mode);
+        rootDoc.querySelectorAll('iframe').forEach(frame => {
+          try {
+            const subDoc = frame.contentDocument || (frame.contentWindow && frame.contentWindow.document);
+            if (subDoc) applyStudentThemeToDoc(subDoc, mode);
+          } catch (e) {}
+        });
+      } catch (e) {}
+    }
+
     function applyStudentCleanStyleToDoc(doc) {
       if (!doc || !doc.body) return;
+      applyStudentThemeToDoc(doc, currentStudentLessonTheme);
       try {
         const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT, null, false);
         const toClean = [];
@@ -4166,7 +4207,14 @@
 
       myChannel.on('broadcast', { event: 'LOAD_LESSON' }, ({ payload }) => {
         if (!isAdmittedToClass || !payload) return;
+        if (payload.lessonTheme === 'day' || payload.lessonTheme === 'night') {
+          currentStudentLessonTheme = payload.lessonTheme;
+          try { localStorage.setItem('elt_deck_theme', payload.lessonTheme); } catch (e) {}
+        }
         loadLessonIntoStudent(payload.lessonId, payload.html, payload.targetSlide);
+        if (payload.lessonTheme === 'day' || payload.lessonTheme === 'night') {
+          setTimeout(() => applyStudentLessonTheme(payload.lessonTheme), 250);
+        }
         if (typeof payload?.teacherGuidedMode === 'boolean') {
           applyTeacherGuidedModeUI(payload.teacherGuidedMode);
         }
@@ -4177,6 +4225,7 @@
         if (!isAdmittedToClass || !payload || !payload.transferId) return;
         if (payload.lessonId && currentLoadedLessonId === payload.lessonId) {
           if (typeof payload.targetSlide === 'number') syncStudentToSlide(payload.targetSlide);
+          if (payload.lessonTheme === 'day' || payload.lessonTheme === 'night') applyStudentLessonTheme(payload.lessonTheme);
           return;
         }
         const total = Number(payload.total) || 0;
@@ -4194,6 +4243,7 @@
             lessonId: payload.lessonId,
             targetSlide: payload.targetSlide || 1,
             teacherGuidedMode: payload.teacherGuidedMode,
+            lessonTheme: payload.lessonTheme,
             total,
             chunks: new Array(total),
             receivedCount: 0,
@@ -4209,7 +4259,14 @@
           const fullHtml = entry.chunks.join('');
           incomingLessonChunks.delete(payload.transferId);
           console.log(`[ELT Live] Lección fragmentada reconstruida (${fullHtml.length} chars, ${entry.total} bloques).`);
+          if (entry.lessonTheme === 'day' || entry.lessonTheme === 'night') {
+            currentStudentLessonTheme = entry.lessonTheme;
+            try { localStorage.setItem('elt_deck_theme', entry.lessonTheme); } catch (e) {}
+          }
           loadLessonIntoStudent(entry.lessonId, fullHtml, entry.targetSlide);
+          if (entry.lessonTheme === 'day' || entry.lessonTheme === 'night') {
+            setTimeout(() => applyStudentLessonTheme(entry.lessonTheme), 250);
+          }
           if (typeof entry.teacherGuidedMode === 'boolean') {
             applyTeacherGuidedModeUI(entry.teacherGuidedMode);
           }
@@ -4222,6 +4279,16 @@
         if (typeof payload?.teacherGuidedMode === 'boolean') {
           applyTeacherGuidedModeUI(payload.teacherGuidedMode);
         }
+        if (payload?.lessonTheme === 'day' || payload?.lessonTheme === 'night') {
+          if (payload.lessonTheme !== currentStudentLessonTheme) {
+            applyStudentLessonTheme(payload.lessonTheme);
+          }
+        }
+      });
+
+      myChannel.on('broadcast', { event: 'LESSON_THEME_SYNC' }, ({ payload }) => {
+        if (!isAdmittedToClass || !payload) return;
+        applyStudentLessonTheme(payload.theme);
       });
 
       myChannel.on('broadcast', { event: 'TEACHER_MODE_STATE' }, ({ payload }) => {

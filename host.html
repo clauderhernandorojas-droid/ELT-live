@@ -816,6 +816,7 @@
           ● Diapositiva <span id="currentSlideLabel" class="font-bold">1</span>
         </span>
         <button id="btnToggleTeacherGuided" type="button" onclick="window.toggleTeacherGuidedMode()" class="hidden text-[11px] font-bold px-2.5 py-0.5 rounded-lg border transition flex items-center gap-1.5 cursor-pointer bg-emerald-950/80 hover:bg-emerald-900 text-emerald-300 border-emerald-700/70" title="Alternar entre Guiar Clase (alumnos siguen tus clics y scroll) y Práctica Libre"><span id="teacherGuidedBtnIcon">🔓</span><span id="teacherGuidedBtnLabel">Práctica Libre</span></button>
+        <button id="btnToggleLessonTheme" type="button" onclick="window.toggleHostLessonTheme && window.toggleHostLessonTheme()" class="hidden text-[11px] font-bold px-2.5 py-0.5 rounded-lg border transition flex items-center gap-1.5 cursor-pointer bg-slate-800/90 hover:bg-slate-700 text-amber-300 border-slate-600/80" title="Cambiar tema de la lección entre Modo Claro y Modo Oscuro (sincronizado con alumnos)"><span id="lessonThemeBtnIcon">☀️</span><span id="lessonThemeBtnLabel">Modo Claro</span></button>
       </div>
     </div>
 
@@ -3089,12 +3090,79 @@
       }
     }
 
+    let currentLessonTheme = 'night';
+    try {
+      if (localStorage.getItem('elt_deck_theme') === 'day') currentLessonTheme = 'day';
+    } catch (e) {}
+
+    function updateHostLessonThemeBtnUI() {
+      const btn = document.getElementById('btnToggleLessonTheme');
+      const iconEl = document.getElementById('lessonThemeBtnIcon');
+      const labelEl = document.getElementById('lessonThemeBtnLabel');
+      if (!btn) return;
+      const isDay = currentLessonTheme === 'day';
+      if (iconEl) iconEl.textContent = isDay ? '🌙' : '☀️';
+      if (labelEl) labelEl.textContent = isDay ? 'Modo Oscuro' : 'Modo Claro';
+      btn.className = isDay
+        ? 'text-[11px] font-bold px-2.5 py-0.5 rounded-lg border transition flex items-center gap-1.5 cursor-pointer bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border-amber-400/70'
+        : 'text-[11px] font-bold px-2.5 py-0.5 rounded-lg border transition flex items-center gap-1.5 cursor-pointer bg-slate-800/90 hover:bg-slate-700 text-amber-300 border-slate-600/80';
+      if (!rawLessonHTML) btn.classList.add('hidden');
+    }
+
+    function applyThemeToDoc(doc, mode) {
+      if (!doc || !doc.body) return;
+      const isDay = mode === 'day';
+      try {
+        doc.body.classList.toggle('day-mode', isDay);
+        if (doc.documentElement && doc.documentElement.hasAttribute('data-theme')) {
+          doc.documentElement.setAttribute('data-theme', isDay ? 'light' : 'dark');
+        }
+        if (doc.body.hasAttribute('data-theme')) {
+          doc.body.setAttribute('data-theme', isDay ? 'light' : 'dark');
+        }
+        const deckBtn = doc.getElementById('btn-theme-toggle');
+        if (deckBtn) {
+          deckBtn.textContent = isDay ? '🌙 Modo Noche' : '☀️ Modo Día';
+        }
+        if (doc.defaultView && doc.defaultView.localStorage) {
+          doc.defaultView.localStorage.setItem('elt_deck_theme', isDay ? 'day' : 'night');
+        }
+      } catch (e) {}
+    }
+
+    function applyHostLessonTheme(mode) {
+      currentLessonTheme = mode === 'day' ? 'day' : 'night';
+      try { localStorage.setItem('elt_deck_theme', currentLessonTheme); } catch (e) {}
+      updateHostLessonThemeBtnUI();
+      try {
+        const docs = getAccessibleHostLessonDocs();
+        docs.forEach(d => applyThemeToDoc(d, currentLessonTheme));
+      } catch (e) {}
+    }
+
+    function broadcastLessonTheme(mode) {
+      if (!roomChannel) return;
+      roomChannel.send({
+        type: 'broadcast',
+        event: 'LESSON_THEME_SYNC',
+        payload: { theme: mode === 'day' ? 'day' : 'night' }
+      });
+    }
+
+    window.toggleHostLessonTheme = function() {
+      const nextTheme = currentLessonTheme === 'day' ? 'night' : 'day';
+      applyHostLessonTheme(nextTheme);
+      broadcastLessonTheme(nextTheme);
+    };
+
     function injectIntoHost(html) {
       if (hostFrame) hostFrame.remove();
       hostFrame = document.createElement('iframe');
       hostFrame.id = 'hostFrame';
       hostFrame.className = 'w-full h-full border-0 bg-white';
       hostFrameContainer.insertBefore(hostFrame, emptyNotice);
+
+      try { localStorage.setItem('elt_deck_theme', currentLessonTheme); } catch (e) {}
 
       const cleanedHtml = stripStrayLiteralNewlinesFromHtml(html || '');
       const safeHtml = cleanedHtml.replace(/(<iframe\b[^>]*?)\s+sandbox\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '$1');
@@ -3107,6 +3175,9 @@
       statusBadge.classList.remove('hidden');
       const btnGuided = document.getElementById('btnToggleTeacherGuided');
       if (btnGuided) btnGuided.classList.remove('hidden');
+      const btnTheme = document.getElementById('btnToggleLessonTheme');
+      if (btnTheme) btnTheme.classList.remove('hidden');
+      updateHostLessonThemeBtnUI();
       const bannerGuided = document.getElementById('teacherGuidedBanner');
       if (bannerGuided && isTeacherGuidedMode) bannerGuided.classList.remove('hidden');
       if (typeof syncHostVideoGalleryMode === 'function') {
@@ -3118,6 +3189,7 @@
           const docs = getAccessibleHostLessonDocs();
           docs.forEach(innerDoc => {
             optimizeLessonLayout(innerDoc);
+            applyThemeToDoc(innerDoc, currentLessonTheme);
             bindTeacherActionCapture(innerDoc);
             innerDoc.addEventListener('click', () => {
               setTimeout(checkHostSlideChange, 40);
@@ -3153,7 +3225,10 @@
                 frame.addEventListener('load', () => {
                   try {
                     const subDoc = frame.contentDocument || (frame.contentWindow && frame.contentWindow.document);
-                    if (subDoc) bindTeacherActionCapture(subDoc);
+                    if (subDoc) {
+                      applyThemeToDoc(subDoc, currentLessonTheme);
+                      bindTeacherActionCapture(subDoc);
+                    }
                   } catch (e) {}
                 });
               }
@@ -3194,7 +3269,7 @@
       roomChannel.send({
         type: 'broadcast',
         event: 'SYNC_SLIDE_NUMBER',
-        payload: { targetSlide: num, teacherGuidedMode: isTeacherGuidedMode }
+        payload: { targetSlide: num, teacherGuidedMode: isTeacherGuidedMode, lessonTheme: currentLessonTheme }
       });
       renderStudentsDashboard();
       if (isTeacherGuidedMode) {
@@ -3210,13 +3285,14 @@
       const targetLessonId = lessonId;
       const targetSlideNow = currentSlide;
       const guidedNow = isTeacherGuidedMode;
+      const themeNow = currentLessonTheme;
 
       if (htmlToSend.length <= CHUNK_SIZE) {
         try {
           await roomChannel.send({
             type: 'broadcast',
             event: 'LOAD_LESSON',
-            payload: { lessonId: targetLessonId, html: htmlToSend, targetSlide: targetSlideNow, teacherGuidedMode: guidedNow }
+            payload: { lessonId: targetLessonId, html: htmlToSend, targetSlide: targetSlideNow, teacherGuidedMode: guidedNow, lessonTheme: themeNow }
           });
         } catch (e) {}
         return;
@@ -3241,7 +3317,8 @@
               total,
               chunk,
               targetSlide: targetSlideNow,
-              teacherGuidedMode: guidedNow
+              teacherGuidedMode: guidedNow,
+              lessonTheme: themeNow
             }
           });
         } catch (e) {
@@ -3261,7 +3338,7 @@
           roomChannel.send({
             type: 'broadcast',
             event: 'SYNC_SLIDE_NUMBER',
-            payload: { targetSlide: currentSlide, isHeartbeat: true, teacherGuidedMode: isTeacherGuidedMode }
+            payload: { targetSlide: currentSlide, isHeartbeat: true, teacherGuidedMode: isTeacherGuidedMode, lessonTheme: currentLessonTheme }
           });
         }
       }, 5000);

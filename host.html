@@ -1246,83 +1246,32 @@
           </div>
 
           <!-- Popover Flotante Extendido de Emojis / Stickers y Reacciones -->
-          <div id="wbEmojiPopover" class="hidden absolute left-20 top-1/2 -translate-y-1/2 z-50 bg-[#1e2124] border border-white/15 rounded-2xl shadow-2xl p-3 w-72 text-white pointer-events-auto">
-            <div class="flex items-center justify-between mb-2 pb-1.5 border-b border-white/10">
-              <span class="text-[11px] font-bold text-slate-300">Catálogo de Emojis y Reacciones</span>
-              <span id="wbActiveEmojiPreview" class="text-lg">⭐</span>
+          <!-- Popover Flotante de Emojis, Categorías y GIFs / Stickers -->
+            <div id="wbEmojiPopover" class="hidden absolute left-20 top-1/2 -translate-y-1/2 z-50 bg-[#1e2124] border border-white/15 rounded-2xl shadow-2xl p-3 w-80 max-w-[88vw] text-white pointer-events-auto">
+              <div class="flex items-center justify-between mb-2 pb-1.5 border-b border-white/10">
+                <span class="text-[11px] font-bold text-slate-200">Emojis y GIFs Animados</span>
+                <span id="wbActiveEmojiPreview" class="text-lg">⭐</span>
+              </div>
+              <div id="wbEmojiTabs" class="flex items-center gap-1 mb-2 overflow-x-auto pb-0.5">
+                <button type="button" data-wb-tab="celebracion" class="wb-emoji-tab px-2 py-1 rounded-lg text-[10px] font-bold bg-indigo-600 text-white whitespace-nowrap transition cursor-pointer">🎉 Celebración</button>
+                <button type="button" data-wb-tab="animo" class="wb-emoji-tab px-2 py-1 rounded-lg text-[10px] font-bold bg-white/5 hover:bg-white/15 text-slate-300 whitespace-nowrap transition cursor-pointer">💪 Ánimo</button>
+                <button type="button" data-wb-tab="logros" class="wb-emoji-tab px-2 py-1 rounded-lg text-[10px] font-bold bg-white/5 hover:bg-white/15 text-slate-300 whitespace-nowrap transition cursor-pointer">🏆 Logros</button>
+                <button type="button" data-wb-tab="divertidos" class="wb-emoji-tab px-2 py-1 rounded-lg text-[10px] font-bold bg-white/5 hover:bg-white/15 text-slate-300 whitespace-nowrap transition cursor-pointer">😄 Divertidos</button>
+                <button type="button" data-wb-tab="gifs" class="wb-emoji-tab px-2 py-1 rounded-lg text-[10px] font-bold bg-white/5 hover:bg-white/15 text-amber-300 whitespace-nowrap transition cursor-pointer">✨ GIFs</button>
+              </div>
+              <p id="wbEmojiHintText" class="text-[10px] text-slate-400 mb-2">Elige uno y haz clic en el lienzo:</p>
+              <div id="wbEmojiGrid" class="grid grid-cols-6 gap-1 text-xl max-h-56 overflow-y-auto pr-1"></div>
+              <div id="wbGifPanel" class="hidden space-y-2">
+                <div id="wbGifGrid" class="grid grid-cols-4 gap-1.5 max-h-48 overflow-y-auto pr-1"></div>
+                <div class="pt-2 border-t border-white/10 space-y-1.5">
+                  <div class="flex items-center gap-1">
+                    <input id="wbGifUrlInput" type="url" placeholder="Pegar URL https://... (.gif, .webp, .png)" class="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500">
+                    <button id="wbGifUrlInsertBtn" type="button" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold transition cursor-pointer shrink-0">Pegar</button>
+                  </div>
+                  <p id="wbGifUrlStatus" class="hidden text-[10px] text-slate-400"></p>
+                </div>
+              </div>
             </div>
-            <p class="text-[10px] text-slate-400 mb-2">Elige uno para colocarlo en el lienzo o reaccionar al elemento seleccionado:</p>
-            <div id="wbEmojiGrid" class="grid grid-cols-6 gap-1 text-lg max-h-60 overflow-y-auto pr-1">
-              <button type="button" data-emoji="😀" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😀</button>
-              <button type="button" data-emoji="😃" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😃</button>
-              <button type="button" data-emoji="😄" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😄</button>
-              <button type="button" data-emoji="😁" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😁</button>
-              <button type="button" data-emoji="😆" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😆</button>
-              <button type="button" data-emoji="😅" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😅</button>
-              <button type="button" data-emoji="🤣" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🤣</button>
-              <button type="button" data-emoji="😂" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😂</button>
-              <button type="button" data-emoji="🙂" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🙂</button>
-              <button type="button" data-emoji="😉" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😉</button>
-              <button type="button" data-emoji="😊" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😊</button>
-              <button type="button" data-emoji="😇" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😇</button>
-              <button type="button" data-emoji="🥰" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🥰</button>
-              <button type="button" data-emoji="😍" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😍</button>
-              <button type="button" data-emoji="🤩" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🤩</button>
-              <button type="button" data-emoji="😘" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😘</button>
-              <button type="button" data-emoji="😜" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😜</button>
-              <button type="button" data-emoji="🤪" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🤪</button>
-              <button type="button" data-emoji="😝" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😝</button>
-              <button type="button" data-emoji="🤗" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🤗</button>
-              <button type="button" data-emoji="🤭" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🤭</button>
-              <button type="button" data-emoji="🤫" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🤫</button>
-              <button type="button" data-emoji="🤔" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🤔</button>
-              <button type="button" data-emoji="😎" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😎</button>
-              <button type="button" data-emoji="🥳" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🥳</button>
-              <button type="button" data-emoji="🤓" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🤓</button>
-              <button type="button" data-emoji="🧐" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🧐</button>
-              <button type="button" data-emoji="😮" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😮</button>
-              <button type="button" data-emoji="😲" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😲</button>
-              <button type="button" data-emoji="🥺" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🥺</button>
-              <button type="button" data-emoji="😢" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😢</button>
-              <button type="button" data-emoji="😭" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😭</button>
-              <button type="button" data-emoji="😱" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😱</button>
-              <button type="button" data-emoji="🤯" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🤯</button>
-              <button type="button" data-emoji="😴" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">😴</button>
-              <button type="button" data-emoji="👍" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">👍</button>
-              <button type="button" data-emoji="👎" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">👎</button>
-              <button type="button" data-emoji="👏" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">👏</button>
-              <button type="button" data-emoji="🙌" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🙌</button>
-              <button type="button" data-emoji="🙏" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🙏</button>
-              <button type="button" data-emoji="💪" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">💪</button>
-              <button type="button" data-emoji="🫶" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🫶</button>
-              <button type="button" data-emoji="❤️" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">❤️</button>
-              <button type="button" data-emoji="🧡" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🧡</button>
-              <button type="button" data-emoji="💛" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">💛</button>
-              <button type="button" data-emoji="💚" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">💚</button>
-              <button type="button" data-emoji="💙" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">💙</button>
-              <button type="button" data-emoji="💜" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">💜</button>
-              <button type="button" data-emoji="⭐" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 bg-white/10 transition">⭐</button>
-              <button type="button" data-emoji="🌟" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🌟</button>
-              <button type="button" data-emoji="✨" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">✨</button>
-              <button type="button" data-emoji="🔥" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🔥</button>
-              <button type="button" data-emoji="🎉" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🎉</button>
-              <button type="button" data-emoji="🎊" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🎊</button>
-              <button type="button" data-emoji="🏆" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🏆</button>
-              <button type="button" data-emoji="🥇" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🥇</button>
-              <button type="button" data-emoji="🎯" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🎯</button>
-              <button type="button" data-emoji="🚀" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🚀</button>
-              <button type="button" data-emoji="💡" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">💡</button>
-              <button type="button" data-emoji="✅" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">✅</button>
-              <button type="button" data-emoji="❌" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">❌</button>
-              <button type="button" data-emoji="❓" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">❓</button>
-              <button type="button" data-emoji="❗" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">❗</button>
-              <button type="button" data-emoji="📌" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">📌</button>
-              <button type="button" data-emoji="💬" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">💬</button>
-              <button type="button" data-emoji="💯" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">💯</button>
-              <button type="button" data-emoji="👀" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">👀</button>
-              <button type="button" data-emoji="🧠" class="wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition">🧠</button>
-            </div>
-          </div>
 
           <!-- Minimapa Táctico Flotante (Esquina Inferior Izquierda) -->
           <div id="wbMinimapCard" class="hidden absolute bottom-16 left-3 z-40 bg-[#1e2124] border border-white/15 rounded-2xl p-2.5 shadow-2xl pointer-events-auto">
@@ -5863,6 +5812,19 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
               }
             }
           };
+          img.onerror = () => {
+            try {
+              if (img.parentNode === wrapper) wrapper.removeChild(img);
+              if (!wrapper.querySelector('.wb-img-fallback')) {
+                const fb = document.createElement('div');
+                fb.className = 'wb-img-fallback w-full h-full flex items-center justify-center select-none pointer-events-none rounded-xl bg-slate-100/90 border border-slate-300/80';
+                fb.style.fontSize = Math.max(36, Math.min(72, Math.round((item.width || 160) * 0.45))) + 'px';
+                fb.style.lineHeight = '1';
+                fb.textContent = item.fallbackEmoji || '✨';
+                wrapper.appendChild(fb);
+              }
+            } catch (e) {}
+          };
           wrapper.appendChild(img);
         }
 
@@ -8324,16 +8286,217 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       wbEmojiPopover.classList.toggle('hidden');
     });
 
-    document.querySelectorAll('.wb-emoji-opt').forEach(btn => {
-      btn.addEventListener('click', () => {
+    const WB_EMOJI_CATEGORIES = {
+      celebracion: ['🎉','🥳','🎊','🎈','🎆','🎇','✨','🎂','🎁','🥂','💃','🕺','🙌','🎶','🎵','🌟','💥','🪅'],
+      animo: ['👏','👍','❤️','🔥','💪','💖','🥰','🤗','🫶','💡','✅','🌈','☀️','🌻','🤝','🙏','💐','⭐'],
+      logros: ['🏆','🥇','🥈','🥉','🎖️','💯','🎯','🚀','👑','🧠','📚','✏️','🎓','📈','💎','⚡','🏅','☑️'],
+      divertidos: ['😂','🤣','😎','🤩','🤯','😜','🤪','🤭','🙃','🫠','🦄','🐱','🐶','🐼','🦊','🦋','🐸','🤖']
+    };
+
+    const WB_CURATED_GIFS = [
+      { label: 'Fiesta', emoji: '🎉', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f389/512.gif' },
+      { label: 'Celebrando', emoji: '🥳', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f973/512.gif' },
+      { label: 'Aplausos', emoji: '👏', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f44f/512.gif' },
+      { label: 'Trofeo', emoji: '🏆', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f3c6/512.gif' },
+      { label: 'Fuego', emoji: '🔥', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f525/512.gif' },
+      { label: 'Asombro', emoji: '🤩', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f929/512.gif' },
+      { label: 'Estrella', emoji: '🌟', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f31f/512.gif' },
+      { label: 'Cohete', emoji: '🚀', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f680/512.gif' },
+      { label: '100 puntos', emoji: '💯', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f4af/512.gif' },
+      { label: 'Pulgar arriba', emoji: '👍', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f44d/512.gif' },
+      { label: 'Cariño', emoji: '🥰', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f970/512.gif' },
+      { label: 'Genial', emoji: '🤯', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f92f/512.gif' },
+      { label: 'Brillos', emoji: '✨', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/2728/512.gif' },
+      { label: 'Corazón', emoji: '❤️‍🔥', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/2764_fe0f_200d_1f525/512.gif' },
+      { label: 'Arcoíris', emoji: '🌈', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f308/512.gif' },
+      { label: 'Unicornio', emoji: '🦄', url: 'https://fonts.gstatic.com/s/e/notoemoji/latest/1f984/512.gif' }
+    ];
+
+    function insertWbGifOrUrlItem(url, fallbackEmoji = '✨') {
+      const cleanUrl = String(url || '').trim();
+      const statusEl = document.getElementById('wbGifUrlStatus');
+      const setStatus = (msg, isErr) => {
+        if (!statusEl) return;
+        if (!msg) { statusEl.classList.add('hidden'); return; }
+        statusEl.textContent = msg;
+        statusEl.className = 'text-[10px] ' + (isErr ? 'text-rose-400' : 'text-emerald-400');
+        statusEl.classList.remove('hidden');
+      };
+
+      if (!/^https:\/\/.+/i.test(cleanUrl)) {
+        setStatus('Usa una URL directa que comience con https://', true);
+        return;
+      }
+
+      setStatus('Validando imagen...', false);
+      const probe = new Image();
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        setStatus('La imagen tardó demasiado en cargar.', true);
+      }, 5500);
+
+      probe.onload = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        setStatus('', false);
+
+        const maxDim = 188;
+        let w = probe.naturalWidth || 180;
+        let h = probe.naturalHeight || 180;
+        if (w > maxDim || h > maxDim) {
+          const r = Math.min(maxDim / w, maxDim / h);
+          w = Math.max(64, Math.round(w * r));
+          h = Math.max(64, Math.round(h * r));
+        }
+
+        let centerWorld = { x: 2000, y: 2000 };
+        if (wbViewport && typeof screenToWorld === 'function') {
+          const rect = wbViewport.getBoundingClientRect();
+          centerWorld = screenToWorld(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        }
+        const jitterX = Math.round((Math.random() - 0.5) * 48);
+        const jitterY = Math.round((Math.random() - 0.5) * 48);
+
+        pushWbHistory();
+        const newItem = {
+          id: 'wb_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+          type: 'image',
+          x: Math.round(centerWorld.x - w / 2 + jitterX),
+          y: Math.round(centerWorld.y - h / 2 + jitterY),
+          width: w,
+          height: h,
+          src: cleanUrl,
+          fallbackEmoji: fallbackEmoji || '✨',
+          isLocked: false,
+          reactions: {}
+        };
+        wbItems.push(newItem);
+        if (typeof setSingleWbSelection === 'function') setSingleWbSelection(newItem.id);
+        setActiveWbTool('select');
+        renderWhiteboardAll();
+        broadcastWbItemUpsert(newItem);
+        if (wbEmojiPopover) wbEmojiPopover.classList.add('hidden');
+        const urlInput = document.getElementById('wbGifUrlInput');
+        if (urlInput) urlInput.value = '';
+      };
+
+      probe.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        setStatus('No se pudo cargar esa URL (verifica que sea un enlace directo a GIF/imagen).', true);
+      };
+
+      probe.src = cleanUrl;
+    }
+
+    (function initWbEmojiAndGifPicker() {
+      const emojiGrid = document.getElementById('wbEmojiGrid');
+      const gifPanel = document.getElementById('wbGifPanel');
+      const gifGrid = document.getElementById('wbGifGrid');
+      const hintText = document.getElementById('wbEmojiHintText');
+      const tabs = document.querySelectorAll('.wb-emoji-tab');
+      if (!emojiGrid) return;
+
+      function renderEmojiCategory(catKey) {
+        const list = WB_EMOJI_CATEGORIES[catKey] || WB_EMOJI_CATEGORIES.celebracion;
+        emojiGrid.innerHTML = '';
+        list.forEach(em => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.dataset.emoji = em;
+          btn.className = 'wb-emoji-opt p-1 rounded-lg hover:bg-white/15 transition cursor-pointer' + (wbSelectedEmoji === em ? ' bg-white/10' : '');
+          btn.textContent = em;
+          emojiGrid.appendChild(btn);
+        });
+      }
+
+      if (gifGrid && !gifGrid.dataset.rendered) {
+        gifGrid.dataset.rendered = '1';
+        WB_CURATED_GIFS.forEach(g => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.title = 'Insertar GIF: ' + g.label;
+          btn.className = 'p-1.5 rounded-xl bg-white/5 hover:bg-white/15 border border-white/10 flex items-center justify-center aspect-square transition cursor-pointer overflow-hidden';
+          const img = document.createElement('img');
+          img.src = g.url;
+          img.alt = g.label;
+          img.loading = 'lazy';
+          img.className = 'w-11 h-11 object-contain pointer-events-none select-none';
+          img.onerror = () => {
+            btn.innerHTML = '<span class="text-2xl">' + g.emoji + '</span>';
+          };
+          btn.appendChild(img);
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            insertWbGifOrUrlItem(g.url, g.emoji);
+          });
+          gifGrid.appendChild(btn);
+        });
+      }
+
+      function selectPickerTab(tabKey) {
+        tabs.forEach(t => {
+          const active = t.dataset.wbTab === tabKey;
+          t.classList.toggle('bg-indigo-600', active);
+          t.classList.toggle('text-white', active);
+          t.classList.toggle('bg-white/5', !active);
+          if (t.dataset.wbTab !== 'gifs') {
+            t.classList.toggle('text-slate-300', !active);
+          }
+        });
+        if (tabKey === 'gifs') {
+          emojiGrid.classList.add('hidden');
+          if (gifPanel) gifPanel.classList.remove('hidden');
+          if (hintText) hintText.textContent = 'Haz clic en un GIF animado o pega una URL https://:';
+        } else {
+          if (gifPanel) gifPanel.classList.add('hidden');
+          emojiGrid.classList.remove('hidden');
+          if (hintText) hintText.textContent = 'Elige un emoji y haz clic en el lienzo:';
+          renderEmojiCategory(tabKey);
+        }
+      }
+
+      tabs.forEach(tab => {
+        tab.addEventListener('click', (e) => {
+          e.stopPropagation();
+          selectPickerTab(tab.dataset.wbTab);
+        });
+      });
+
+      emojiGrid.addEventListener('click', (e) => {
+        const btn = e.target.closest('.wb-emoji-opt');
+        if (!btn) return;
         wbSelectedEmoji = btn.dataset.emoji;
-        document.getElementById('wbActiveEmojiPreview').textContent = wbSelectedEmoji;
-        document.querySelectorAll('.wb-emoji-opt').forEach(b => b.classList.remove('bg-white/10'));
+        const preview = document.getElementById('wbActiveEmojiPreview');
+        if (preview) preview.textContent = wbSelectedEmoji;
+        emojiGrid.querySelectorAll('.wb-emoji-opt').forEach(b => b.classList.remove('bg-white/10'));
         btn.classList.add('bg-white/10');
         setActiveWbTool('emoji');
-        wbEmojiPopover.classList.add('hidden');
+        if (wbEmojiPopover) wbEmojiPopover.classList.add('hidden');
       });
-    });
+
+      const urlInput = document.getElementById('wbGifUrlInput');
+      const urlBtn = document.getElementById('wbGifUrlInsertBtn');
+      if (urlBtn && urlInput) {
+        urlBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          insertWbGifOrUrlItem(urlInput.value, '✨');
+        });
+        urlInput.addEventListener('keydown', (e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            insertWbGifOrUrlItem(urlInput.value, '✨');
+          }
+        });
+      }
+
+      selectPickerTab('celebracion');
+    })();
 
     // Subida de imagen comprimida para sincronización instantánea
     document.getElementById('wbImageInput').addEventListener('change', (e) => {

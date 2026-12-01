@@ -265,7 +265,7 @@ if (typeof TextDecoder === 'undefined') {
       this.outRing = new RingBuffer(DEFAULT_FRAME_SIZE * 16);
       this.frame = new Float32Array(DEFAULT_FRAME_SIZE);
       this.primed = false;
-      this.primeThreshold = DEFAULT_FRAME_SIZE * 3;
+      this.primeThreshold = DEFAULT_FRAME_SIZE + 128;
       this.bypass = false;
       this.alive = true;
       this.fallbackSent = false;
@@ -305,7 +305,7 @@ if (typeof TextDecoder === 'undefined') {
           this.inRing = new RingBuffer(detectedSize * 16);
           this.outRing = new RingBuffer(detectedSize * 16);
           this.frame = new Float32Array(detectedSize);
-          this.primeThreshold = detectedSize * 3;
+          this.primeThreshold = detectedSize + 128;
         }
         this.core.set_enabled(true);
         this.core.set_presence_gain_db(typeof opts.presenceGainDb === 'number' ? opts.presenceGainDb : 0);

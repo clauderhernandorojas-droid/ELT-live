@@ -33,6 +33,7 @@
     },
     "files": [
       "**/*",
+      "assets/**",
       "!scratch/**",
       "!ELT LIVE WEB/**"
     ],

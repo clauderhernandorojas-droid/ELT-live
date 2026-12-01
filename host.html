@@ -10804,7 +10804,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         console.log('[LiveKit] Host conectado exitosamente a la sala:', pin);
 
         if (webrtcAudioEnabled) {
-          await room.localParticipant.setMicrophoneEnabled(true);
+          await setLiveKitMicrophoneWithDF3(room, true);
         }
         if (webrtcVideoEnabled) {
           await room.localParticipant.setCameraEnabled(true);
@@ -10983,24 +10983,18 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
       try {
         const newStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            deviceId: { ideal: deviceId },
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: false,
-            channelCount: 1,
-            sampleRate: { ideal: 48000 }
-          },
+          audio: getEltMicAudioConstraints(deviceId),
           video: false
         });
 
-        const processedStream = createVoiceNoiseGateStream(newStream);
+        const processedStream = await createDeepFilter3Stream(newStream, 'p2p');
         const newAudioTrack = processedStream.getAudioTracks()[0];
         if (!newAudioTrack) return;
         newAudioTrack.enabled = Boolean(webrtcAudioEnabled);
 
         if (p2pLocalStream) {
           p2pLocalStream.getAudioTracks().forEach(oldTrack => {
+            if (oldTrack === newAudioTrack) return;
             try { oldTrack.stop(); } catch (e) {}
             try { p2pLocalStream.removeTrack(oldTrack); } catch (e) {}
           });
@@ -11008,6 +11002,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         } else {
           p2pLocalStream = processedStream;
         }
+        originalMicTrack = newAudioTrack;
 
         if (typeof webrtcPeers !== 'undefined') {
           for (const peerId of Object.keys(webrtcPeers)) {
@@ -11020,7 +11015,11 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
         if (typeof currentVideoMode !== 'undefined' && currentVideoMode === 'livekit' && typeof livekitRoom !== 'undefined' && livekitRoom) {
           try {
-            await livekitRoom.switchActiveDevice('audioinput', deviceId);
+            if (webrtcAudioEnabled) {
+              await setLiveKitMicrophoneWithDF3(livekitRoom, true);
+            } else {
+              await livekitRoom.switchActiveDevice('audioinput', deviceId);
+            }
           } catch (lkErr) {
             console.warn('[LiveKit] Error cambiando micrófono:', lkErr);
           }
@@ -11817,6 +11816,27 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         });
       }
 
+      const df3ModeSelect = document.getElementById('popoverDf3ModeSelect');
+      if (df3ModeSelect) {
+        const savedDf3Mode = localStorage.getItem('elt_pref_df3_mode') === 'direct' ? 'direct' : 'auto';
+        df3ModeSelect.value = savedDf3Mode;
+        df3ModeSelect.addEventListener('change', (e) => {
+          const mode = e.target.value === 'direct' ? 'direct' : 'auto';
+          try { localStorage.setItem('elt_pref_df3_mode', mode); } catch (err) {}
+          if (mode === 'auto') {
+            try { sessionStorage.removeItem('elt_df3_disabled'); } catch (err) {}
+          } else {
+            cleanupDeepFilter3Pipeline();
+          }
+          const activeMicId = document.getElementById('popoverMicSelect')?.value || localStorage.getItem('elt_pref_mic_id') || 'default';
+          if (currentVideoMode === 'livekit' && livekitRoom && webrtcAudioEnabled) {
+            setLiveKitMicrophoneWithDF3(livekitRoom, true);
+          } else {
+            changeActiveMicrophone(activeMicId);
+          }
+        });
+      }
+
       document.getElementById('popoverTestSpeakerBtn')?.addEventListener('click', (e) => {
         e.stopPropagation();
         playSpeakerTestChord();
@@ -12192,6 +12212,296 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       }
     }
 
+    // ==================== DEEPFILTERNET3 WASM + AUDIOWORKLET (COSTO $0.00, FALLBACK AUTOMÁTICO) ====================
+    window.__eltDf3Pipelines = window.__eltDf3Pipelines || {};
+    window.__eltDf3CompiledWasm = window.__eltDf3CompiledWasm || null;
+
+    function isWasmSimdSupported() {
+      try {
+        if (typeof WebAssembly !== 'object' || typeof WebAssembly.validate !== 'function') return false;
+        return WebAssembly.validate(new Uint8Array([
+          0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123,
+          3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11
+        ]));
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function shouldUseDeepFilter3() {
+      try {
+        if (localStorage.getItem('elt_pref_df3_mode') === 'direct') return false;
+        if (sessionStorage.getItem('elt_df3_disabled') === '1') return false;
+        if (typeof navigator !== 'undefined') {
+          if (typeof navigator.hardwareConcurrency === 'number' && navigator.hardwareConcurrency < 4) return false;
+          if (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory < 4) return false;
+        }
+        const AudioCtx = typeof window !== 'undefined' ? (window.AudioContext || window.webkitAudioContext) : null;
+        if (!AudioCtx || typeof AudioWorkletNode === 'undefined') return false;
+        if (!isWasmSimdSupported()) return false;
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function getEltMicAudioConstraints(deviceId) {
+      const constraints = {
+        echoCancellation: true,
+        noiseSuppression: !shouldUseDeepFilter3(),
+        autoGainControl: false,
+        channelCount: 1,
+        sampleRate: { ideal: 48000 }
+      };
+      if (deviceId && deviceId !== 'default') {
+        constraints.deviceId = { ideal: deviceId };
+      }
+      return constraints;
+    }
+
+    async function restoreNativeNoiseSuppression(track) {
+      if (!track || typeof track.applyConstraints !== 'function' || track.readyState !== 'live') return;
+      try {
+        await track.applyConstraints({
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: false,
+          channelCount: 1,
+          sampleRate: { ideal: 48000 }
+        });
+      } catch (e) {
+        try { await track.applyConstraints({ noiseSuppression: true }); } catch (e2) {}
+      }
+    }
+
+    function cleanupDeepFilter3Pipeline(pipelineKey) {
+      const keys = pipelineKey ? [pipelineKey] : Object.keys(window.__eltDf3Pipelines || {});
+      keys.forEach(k => {
+        const entry = window.__eltDf3Pipelines[k];
+        if (!entry) return;
+        delete window.__eltDf3Pipelines[k];
+        try { entry.cleanup(); } catch (e) {}
+      });
+    }
+
+    async function createDeepFilter3Stream(rawStream, pipelineKey = 'p2p') {
+      if (!rawStream || typeof rawStream.getAudioTracks !== 'function') return rawStream;
+      const audioTracks = rawStream.getAudioTracks();
+      if (!audioTracks || audioTracks.length === 0) return rawStream;
+      const rawTrack = audioTracks[0];
+      if (!rawTrack || rawTrack._eltDf3Processed) return rawStream;
+
+      // Protección 1: Chequeo previo de hardware y soporte (0 ms)
+      if (!shouldUseDeepFilter3()) {
+        await restoreNativeNoiseSuppression(rawTrack);
+        return rawStream;
+      }
+
+      cleanupDeepFilter3Pipeline(pipelineKey);
+
+      const INIT_TIMEOUT_MS = 3500;
+      const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      let timeoutId = null;
+      let ctx = null;
+      let sourceNode = null;
+      let workletNode = null;
+      let destination = null;
+      let cleaned = false;
+
+      const teardownLocal = (stopRaw) => {
+        if (cleaned) return;
+        cleaned = true;
+        try { if (workletNode) { workletNode.port.postMessage({ type: 'destroy' }); workletNode.disconnect(); } } catch (e) {}
+        try { if (sourceNode) sourceNode.disconnect(); } catch (e) {}
+        try { if (destination) destination.disconnect(); } catch (e) {}
+        try { if (ctx && ctx.state !== 'closed') ctx.close(); } catch (e) {}
+        if (stopRaw) {
+          try { if (rawTrack && rawTrack.readyState === 'live') rawTrack.stop(); } catch (e) {}
+        }
+        if (window.__eltDf3Pipelines[pipelineKey] && window.__eltDf3Pipelines[pipelineKey].rawTrack === rawTrack) {
+          delete window.__eltDf3Pipelines[pipelineKey];
+        }
+      };
+
+      try {
+        const initTask = (async () => {
+          const wasmUrl = new URL('./assets/audio/df3_core.wasm', window.location.href).href;
+          const workletUrl = new URL('./assets/audio/df3-worklet.js', window.location.href).href;
+
+          if (!window.__eltDf3CompiledWasm) {
+            const resp = await fetch(wasmUrl, abortCtrl ? { signal: abortCtrl.signal } : undefined);
+            if (!resp.ok) throw new Error('HTTP ' + resp.status + ' al cargar df3_core.wasm');
+            const wasmBytes = await resp.arrayBuffer();
+            window.__eltDf3CompiledWasm = await WebAssembly.compile(wasmBytes);
+          }
+
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          ctx = new AudioCtx({ sampleRate: 48000 });
+          if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+            await ctx.resume().catch(() => {});
+          }
+          await ctx.audioWorklet.addModule(workletUrl);
+
+          workletNode = new AudioWorkletNode(ctx, 'elt-deepfilter3-processor', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [1],
+            processorOptions: {
+              wasmModule: window.__eltDf3CompiledWasm,
+              presenceGainDb: 0,
+              attenuationLimitDb: 60
+            }
+          });
+
+          await new Promise((resolve, reject) => {
+            workletNode.port.onmessage = (evt) => {
+              const msg = evt && evt.data;
+              if (!msg) return;
+              if (msg.type === 'ready') {
+                resolve();
+              } else if (msg.type === 'fallback') {
+                reject(new Error(msg.reason || 'df3-init-fallback'));
+              }
+            };
+          });
+
+          sourceNode = ctx.createMediaStreamSource(new MediaStream([rawTrack]));
+          destination = ctx.createMediaStreamDestination();
+          sourceNode.connect(workletNode);
+          workletNode.connect(destination);
+
+          // Regla estricta anti-doble-filtrado: desactivar noiseSuppression nativo mientras DF3 esté saludable
+          if (typeof rawTrack.applyConstraints === 'function') {
+            try {
+              await rawTrack.applyConstraints({
+                echoCancellation: true,
+                noiseSuppression: false,
+                autoGainControl: false,
+                channelCount: 1,
+                sampleRate: { ideal: 48000 }
+              });
+            } catch (cErr) {
+              try { await rawTrack.applyConstraints({ noiseSuppression: false }); } catch (cErr2) {}
+            }
+          }
+
+          // Protección 3: Watchdog en tiempo real desde el AudioWorklet -> bypass transparente sin cortar llamada
+          workletNode.port.onmessage = (evt) => {
+            const msg = evt && evt.data;
+            if (!msg || msg.type !== 'fallback') return;
+            console.warn('[ELT DF3] Watchdog activó fallback transparente a audio nativo:', msg.reason || 'overrun', msg);
+            try { sessionStorage.setItem('elt_df3_disabled', '1'); } catch (e) {}
+            try {
+              if (sourceNode && destination) {
+                try { sourceNode.disconnect(); } catch (e) {}
+                try { workletNode.disconnect(); } catch (e) {}
+                try { workletNode.port.postMessage({ type: 'destroy' }); } catch (e) {}
+                sourceNode.connect(destination);
+              }
+            } catch (e) {}
+            restoreNativeNoiseSuppression(rawTrack);
+          };
+
+          const processedTrack = destination.stream.getAudioTracks()[0];
+          if (!processedTrack) throw new Error('No se generó pista procesada en DF3');
+
+          processedTrack._eltDf3Processed = true;
+          processedTrack._rawTrack = rawTrack;
+          processedTrack._eltDf3Cleanup = () => teardownLocal(true);
+          const origStop = processedTrack.stop.bind(processedTrack);
+          processedTrack.stop = () => {
+            teardownLocal(true);
+            try { origStop(); } catch (e) {}
+          };
+          rawTrack.addEventListener('ended', () => teardownLocal(false), { once: true });
+
+          window.__eltDf3Pipelines[pipelineKey] = {
+            rawTrack,
+            processedTrack,
+            cleanup: () => teardownLocal(true)
+          };
+
+          const outStream = new MediaStream();
+          rawStream.getVideoTracks().forEach(vt => outStream.addTrack(vt));
+          outStream.addTrack(processedTrack);
+          console.log('[ELT DF3] DeepFilterNet3 WASM activo (noiseSuppression nativo desactivado, sin doble filtrado).');
+          return outStream;
+        })();
+
+        // Protección 2: Timeout estricto de 3500 ms
+        const timeoutPromise = new Promise((_, reject) => {
+          timeoutId = setTimeout(() => {
+            if (abortCtrl) { try { abortCtrl.abort(); } catch (e) {} }
+            reject(new Error('Timeout de inicialización DeepFilterNet3 (>3500 ms)'));
+          }, INIT_TIMEOUT_MS);
+        });
+
+        const resultStream = await Promise.race([initTask, timeoutPromise]);
+        if (timeoutId) clearTimeout(timeoutId);
+        return resultStream;
+      } catch (err) {
+        if (timeoutId) clearTimeout(timeoutId);
+        teardownLocal(false);
+        try { sessionStorage.setItem('elt_df3_disabled', '1'); } catch (e) {}
+        console.warn('[ELT DF3] Fallback automático a audio nativo:', err && err.message ? err.message : err);
+        await restoreNativeNoiseSuppression(rawTrack);
+        return rawStream;
+      }
+    }
+
+    async function setLiveKitMicrophoneWithDF3(room, enabled) {
+      if (!room || !room.localParticipant) return;
+      if (!enabled) {
+        cleanupDeepFilter3Pipeline('livekit');
+        if (window.__eltLkDf3Track) {
+          try { await room.localParticipant.unpublishTrack(window.__eltLkDf3Track, true); } catch (e) {}
+          try { window.__eltLkDf3Track.stop(); } catch (e) {}
+          window.__eltLkDf3Track = null;
+        }
+        try { await room.localParticipant.setMicrophoneEnabled(false); } catch (e) {}
+        return;
+      }
+
+      if (!shouldUseDeepFilter3()) {
+        cleanupDeepFilter3Pipeline('livekit');
+        if (window.__eltLkDf3Track) {
+          try { await room.localParticipant.unpublishTrack(window.__eltLkDf3Track, true); } catch (e) {}
+          window.__eltLkDf3Track = null;
+        }
+        await room.localParticipant.setMicrophoneEnabled(true);
+        return;
+      }
+
+      try {
+        const savedMicId = localStorage.getItem('elt_pref_mic_id') || '';
+        const rawStream = await navigator.mediaDevices.getUserMedia({
+          audio: getEltMicAudioConstraints(savedMicId),
+          video: false
+        });
+        const processedStream = await createDeepFilter3Stream(rawStream, 'livekit');
+        const processedTrack = processedStream.getAudioTracks()[0];
+        if (!processedTrack) throw new Error('Sin pista de audio para LiveKit');
+
+        if (window.__eltLkDf3Track) {
+          try { await room.localParticipant.unpublishTrack(window.__eltLkDf3Track, true); } catch (e) {}
+          window.__eltLkDf3Track = null;
+        }
+        try { await room.localParticipant.setMicrophoneEnabled(false); } catch (e) {}
+
+        await room.localParticipant.publishTrack(processedTrack, {
+          source: (typeof LivekitClient !== 'undefined' && LivekitClient.Track && LivekitClient.Track.Source)
+            ? LivekitClient.Track.Source.Microphone
+            : 'microphone',
+          name: 'microphone'
+        });
+        window.__eltLkDf3Track = processedTrack;
+      } catch (lkDf3Err) {
+        console.warn('[LiveKit DF3] Fallback a micrófono nativo LiveKit:', lkDf3Err);
+        cleanupDeepFilter3Pipeline('livekit');
+        await room.localParticipant.setMicrophoneEnabled(true);
+      }
+    }
+
     const applyVoiceNoiseReduction = createVoiceNoiseGateStream;
 
     // ==================== FUNCIONES WEBRTC P2P DIRECTO (GRATIS ILIMITADO) ====================
@@ -12215,16 +12525,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           videoConstraints.deviceId = { ideal: savedCamId };
         }
 
-        const audioConstraints = {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: false,
-          channelCount: 1,
-          sampleRate: { ideal: 48000 }
-        };
-        if (savedMicId) {
-          audioConstraints.deviceId = { ideal: savedMicId };
-        }
+        const audioConstraints = getEltMicAudioConstraints(savedMicId);
 
         // Limpieza previa de tracks terminados o huérfanos antes de pedir cámara
         if (p2pLocalStream) {
@@ -12280,7 +12581,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           }
 
           if (p2pLocalStream) {
-            p2pLocalStream = applyVoiceNoiseReduction(p2pLocalStream);
+            p2pLocalStream = await createDeepFilter3Stream(p2pLocalStream, 'p2p');
             p2pLocalStream.getAudioTracks().forEach(t => {
               t.enabled = Boolean(wantAudio);
               if (t._rawTrack) t._rawTrack.enabled = Boolean(wantAudio);
@@ -12300,7 +12601,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
               } catch (errA2) {}
             }
             if (aStream) {
-              aStream = applyVoiceNoiseReduction(aStream);
+              aStream = await createDeepFilter3Stream(aStream, 'p2p');
               aStream.getAudioTracks().forEach(t => {
                 t.enabled = true;
                 if (t._rawTrack) t._rawTrack.enabled = true;
@@ -13144,7 +13445,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       webrtcAudioEnabled = !webrtcAudioEnabled;
       if (currentVideoMode === 'livekit' && livekitRoom) {
         try {
-          await livekitRoom.localParticipant.setMicrophoneEnabled(webrtcAudioEnabled);
+          await setLiveKitMicrophoneWithDF3(livekitRoom, webrtcAudioEnabled);
         } catch (err) {
           console.warn('[LiveKit] Error alternando micrófono:', err);
           webrtcAudioEnabled = !webrtcAudioEnabled;
@@ -13155,22 +13456,17 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
             const hasLiveAudio = p2pLocalStream && p2pLocalStream.getAudioTracks().some(t => t.readyState === 'live');
             if (!p2pLocalStream || !hasLiveAudio) {
               try {
+                const savedMicId = localStorage.getItem('elt_pref_mic_id') || '';
                 let micStream = null;
                 try {
                   micStream = await navigator.mediaDevices.getUserMedia({
-                    audio: {
-                      echoCancellation: true,
-                      noiseSuppression: true,
-                      autoGainControl: false,
-                      channelCount: 1,
-                      sampleRate: { ideal: 48000 }
-                    }
+                    audio: getEltMicAudioConstraints(savedMicId)
                   });
                 } catch (micErr1) {
                   micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
                 }
                 if (micStream) {
-                  micStream = applyVoiceNoiseReduction(micStream);
+                  micStream = await createDeepFilter3Stream(micStream, 'p2p');
                   if (!p2pLocalStream) {
                     p2pLocalStream = micStream;
                   } else {
@@ -17138,7 +17434,7 @@ btnMinimizeVideoStrip?.addEventListener('click', (e) => {
 
       if (currentVideoMode === 'livekit' && livekitRoom) {
         try {
-          await livekitRoom.localParticipant.setMicrophoneEnabled(true);
+          await setLiveKitMicrophoneWithDF3(livekitRoom, true);
         } catch (e) {}
       } else if (currentVideoMode === 'p2p') {
         if (!p2pLocalStream) {
@@ -17163,7 +17459,7 @@ btnMinimizeVideoStrip?.addEventListener('click', (e) => {
       isHostPushToTalkActive = false;
       if (currentVideoMode === 'livekit' && livekitRoom) {
         try {
-          livekitRoom.localParticipant.setMicrophoneEnabled(false);
+          setLiveKitMicrophoneWithDF3(livekitRoom, false);
         } catch (e) {}
       } else if (currentVideoMode === 'p2p') {
         if (p2pLocalStream) {
@@ -17368,6 +17664,17 @@ btnMinimizeVideoStrip?.addEventListener('click', (e) => {
         </span>
         <input id="popoverNoiseSuppressionToggle" type="checkbox" class="accent-sky-500 w-3.5 h-3.5 cursor-pointer rounded">
       </label>
+
+      <!-- Modo de supresión de ruido IA (DeepFilterNet3) -->
+      <div class="space-y-1">
+        <label for="popoverDf3ModeSelect" class="block text-[11px] font-medium text-slate-400 flex items-center gap-1.5">
+          <i class="fa-solid fa-brain text-emerald-400"></i> Filtro de ruido IA:
+        </label>
+        <select id="popoverDf3ModeSelect" class="w-full bg-[#26292e] border border-slate-600 rounded-lg px-2 py-1.5 text-slate-200 focus:outline-none focus:border-emerald-500 text-[11px] cursor-pointer">
+          <option value="auto">Auto (DeepFilterNet3)</option>
+          <option value="direct">Audio Directo</option>
+        </select>
+      </div>
 
       <!-- Botón Probar altavoz -->
       <button type="button" id="popoverTestSpeakerBtn" class="w-full flex items-center justify-center gap-1.5 bg-[#26292e] hover:bg-slate-700/90 border border-slate-600/80 text-slate-100 font-medium text-[11px] py-1.5 px-2.5 rounded-lg transition-colors cursor-pointer">

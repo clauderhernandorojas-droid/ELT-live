@@ -12336,7 +12336,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           }
 
           const AudioCtx = window.AudioContext || window.webkitAudioContext;
-          ctx = new AudioCtx({ sampleRate: 48000 });
+          ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 'playback' });
           if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
             await ctx.resume().catch(() => {});
           }

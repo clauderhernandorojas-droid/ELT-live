@@ -136,7 +136,17 @@ if (typeof TextDecoder === 'undefined') {
       './denoise_voice_core_bg.js': {
         __proto__: null,
         __wbg___wbindgen_copy_to_typed_array_caa344bd6a9e2ba2: function (ptr, len, target) {
-          new Uint8Array(target.buffer, target.byteOffset, target.byteLength).set(getArrayU8(ptr, len));
+          const p = ptr >>> 0;
+          if (target instanceof Float32Array && (p & 3) === 0 && len === target.byteLength) {
+            const src = getFloat32Memory();
+            const start = p >>> 2;
+            const n = target.length;
+            for (let i = 0; i < n; i++) {
+              target[i] = src[start + i];
+            }
+            return;
+          }
+          new Uint8Array(target.buffer, target.byteOffset, target.byteLength).set(getArrayU8(p, len));
         },
         __wbg___wbindgen_is_function_147961669f068cd4: (v) => typeof v === 'function',
         __wbg___wbindgen_is_object_3a2c414391dbf751: (v) => typeof v === 'object' && v !== null,
@@ -255,12 +265,16 @@ if (typeof TextDecoder === 'undefined') {
       this.outRing = new RingBuffer(DEFAULT_FRAME_SIZE * 16);
       this.frame = new Float32Array(DEFAULT_FRAME_SIZE);
       this.primed = false;
-      this.primeThreshold = DEFAULT_FRAME_SIZE * 2;
+      this.primeThreshold = DEFAULT_FRAME_SIZE * 3;
       this.bypass = false;
       this.alive = true;
       this.fallbackSent = false;
       this.consecutiveBadBlocks = 0;
       this.pendingUnderrun = false;
+      this.lastOutputSample = 0;
+      this.fadeInTotal = 32;
+      this.fadeInRemaining = 0;
+      this.fadeStartSample = 0;
 
       this.port.onmessage = (evt) => {
         const msg = evt && evt.data;
@@ -291,7 +305,7 @@ if (typeof TextDecoder === 'undefined') {
           this.inRing = new RingBuffer(detectedSize * 16);
           this.outRing = new RingBuffer(detectedSize * 16);
           this.frame = new Float32Array(detectedSize);
-          this.primeThreshold = detectedSize * 2;
+          this.primeThreshold = detectedSize * 3;
         }
         this.core.set_enabled(true);
         this.core.set_presence_gain_db(typeof opts.presenceGainDb === 'number' ? opts.presenceGainDb : 0);
@@ -369,15 +383,29 @@ if (typeof TextDecoder === 'undefined') {
 
         if (!this.primed && this.outRing.count >= this.primeThreshold) {
           this.primed = true;
+          this.fadeStartSample = this.lastOutputSample;
+          this.fadeInRemaining = this.fadeInTotal;
         }
 
         if (this.primed) {
           let hadUnderrun = false;
-          for (let i = 0; i < output.length; i++) {
+          const outLen = output.length;
+          for (let i = 0; i < outLen; i++) {
             if (this.outRing.count > 0) {
-              output[i] = this.outRing.pop();
+              let sample = this.outRing.pop();
+              if (this.fadeInRemaining > 0) {
+                const alpha = (this.fadeInTotal - this.fadeInRemaining + 1) / this.fadeInTotal;
+                sample = this.fadeStartSample + (sample - this.fadeStartSample) * alpha;
+                this.fadeInRemaining--;
+              }
+              output[i] = sample;
+              this.lastOutputSample = sample;
             } else {
-              output[i] = input ? input[i] : 0;
+              // Suavizado exponencial en micro-underrun para evitar saltos abruptos de amplitud (clics)
+              this.lastOutputSample *= 0.96;
+              output[i] = this.lastOutputSample;
+              this.fadeStartSample = this.lastOutputSample;
+              this.fadeInRemaining = this.fadeInTotal;
               hadUnderrun = true;
             }
           }
@@ -385,9 +413,9 @@ if (typeof TextDecoder === 'undefined') {
             this.pendingUnderrun = true;
           }
         } else {
-          // Warm-up corto (20 ms): passthrough limpio para evitar silencio inicial
-          if (input) output.set(input);
-          else output.fill(0);
+          // Warm-up corto (30 ms): silencio limpio con fade-in al completar priming (sin salto de fase raw->procesado)
+          output.fill(0);
+          this.lastOutputSample = 0;
         }
       } catch (err) {
         this.triggerFallback('process-error', 0, String(err));

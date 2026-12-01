@@ -10358,6 +10358,51 @@
       }
     }
 
+    let __eltStudentMicRecoveryInFlight = false;
+    let __eltStudentDeviceChangeTimer = null;
+
+    function bindStudentMicTrackRecovery(track) {
+      if (!track || track._eltRecoveryBound) return;
+      track._eltRecoveryBound = true;
+      track.addEventListener('ended', () => {
+        if (typeof currentVideoMode === 'undefined' || currentVideoMode !== 'p2p' || !webrtcAudioEnabled) return;
+        console.warn('[P2P Student Audio] Pista de micrófono finalizada (posible cambio Bluetooth/dispositivo). Re-sincronizando...');
+        recoverStudentP2PMicTrack('track-ended');
+      });
+    }
+
+    async function recoverStudentP2PMicTrack(reason) {
+      if (__eltStudentMicRecoveryInFlight) return;
+      if (typeof currentVideoMode === 'undefined' || currentVideoMode !== 'p2p' || !webrtcAudioEnabled) return;
+      __eltStudentMicRecoveryInFlight = true;
+      try {
+        const savedMicId = localStorage.getItem('elt_pref_mic_id') || '';
+        const currentTrack = p2pLocalStream && p2pLocalStream.getAudioTracks()[0];
+        let targetMicId = savedMicId || 'default';
+        if (savedMicId && navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+          try {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const hasSaved = devices.some(d => d.kind === 'audioinput' && d.deviceId === savedMicId);
+            if (!hasSaved) targetMicId = 'default';
+          } catch (e) {}
+        }
+        const currentEndedOrMuted = !currentTrack || currentTrack.readyState !== 'live' || currentTrack.muted;
+        const currentDeviceId = currentTrack && typeof currentTrack.getSettings === 'function' ? (currentTrack.getSettings().deviceId || '') : '';
+        const shouldSwitchToSaved = Boolean(savedMicId && targetMicId === savedMicId && currentDeviceId && currentDeviceId !== savedMicId);
+        if (reason === 'devicechange' && !currentEndedOrMuted && !shouldSwitchToSaved) {
+          return;
+        }
+        await changeActiveMicrophone(targetMicId);
+        if (typeof syncP2PTracksToAllPeers === 'function') {
+          await syncP2PTracksToAllPeers();
+        }
+      } catch (err) {
+        console.warn('[P2P Student Audio] Error recuperando micrófono:', err);
+      } finally {
+        __eltStudentMicRecoveryInFlight = false;
+      }
+    }
+
     async function changeActiveMicrophone(deviceId) {
       if (!deviceId) return;
       localStorage.setItem('elt_pref_mic_id', deviceId);
@@ -10367,15 +10412,18 @@
       }
 
       try {
+        const audioConstraints = {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: false,
+          channelCount: 1,
+          sampleRate: { ideal: 48000 }
+        };
+        if (deviceId && deviceId !== 'default') {
+          audioConstraints.deviceId = { ideal: deviceId };
+        }
         const newStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            deviceId: { ideal: deviceId },
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: false,
-            channelCount: 1,
-            sampleRate: { ideal: 48000 }
-          },
+          audio: audioConstraints,
           video: false
         });
 
@@ -10383,6 +10431,7 @@
         const newAudioTrack = processedStream.getAudioTracks()[0];
         if (!newAudioTrack) return;
         newAudioTrack.enabled = Boolean(webrtcAudioEnabled);
+        bindStudentMicTrackRecovery(newAudioTrack);
 
         if (p2pLocalStream) {
           p2pLocalStream.getAudioTracks().forEach(oldTrack => {
@@ -10393,14 +10442,26 @@
         } else {
           p2pLocalStream = processedStream;
         }
+        originalMicTrack = newAudioTrack;
 
+        let needsFullSync = false;
         if (typeof webrtcPeers !== 'undefined') {
           for (const peerId of Object.keys(webrtcPeers)) {
             const peer = webrtcPeers[peerId];
             if (peer && peer.audioSender) {
-              try { await peer.audioSender.replaceTrack(newAudioTrack); } catch (e) {}
+              try {
+                await peer.audioSender.replaceTrack(newAudioTrack);
+              } catch (e) {
+                console.warn('[P2P Student Audio] replaceTrack falló, forzando syncP2PTracksToAllPeers:', e);
+                needsFullSync = true;
+              }
+            } else if (peer && peer.pc && webrtcAudioEnabled) {
+              needsFullSync = true;
             }
           }
+        }
+        if (needsFullSync && typeof syncP2PTracksToAllPeers === 'function') {
+          try { await syncP2PTracksToAllPeers(); } catch (e) {}
         }
 
         if (typeof currentVideoMode !== 'undefined' && currentVideoMode === 'livekit' && typeof livekitRoom !== 'undefined' && livekitRoom) {
@@ -10893,85 +10954,6 @@
 
             // blurCanvas: fondo desenfocado (1.04x centrado) + persona nítida encima, en una sola pasada
             const scale = 1.04;
-            const ox = (vw * (scale - 1)) / 2;
-            const oy = (vh * (scale - 1)) / 2;
-            ctx.filter = 'blur(12px)';
-            ctx.drawImage(blurSourceVideoEl, -ox, -oy, vw * scale, vh * scale);
-            ctx.filter = 'none';
-            ctx.drawImage(blurPersonCanvasEl, 0, 0, vw, vh);
-
-            if (typeof mask.close === 'function') mask.close();
-          } finally {
-            isSegmentingFrame = false;
-          }
-        });
-      } catch (segErr) {
-        isSegmentingFrame = false;
-        // Frame fallido: video limpio, nunca un frame congelado
-        ctx.filter = 'none';
-        ctx.drawImage(blurSourceVideoEl, 0, 0, vw, vh);
-      }
-    }
-
-    function updateVideoBlurBtnUI() {
-      const btn = document.getElementById('bottomVideoBlurBtn');
-      const label = document.getElementById('bottomVideoBlurLabel');
-      if (!btn) return;
-      if (isVideoBlurEnabled) {
-        btn.classList.add('bg-sky-600/30', 'text-sky-300');
-        btn.style.boxShadow = '0 0 0 2px #0284c7';
-        if (label) label.textContent = 'Fondo: ON';
-      } else {
-        btn.classList.remove('bg-sky-600/30', 'text-sky-300');
-        btn.style.boxShadow = '';
-        if (label) label.textContent = 'Fondo';
-      }
-    }
-
-    let imageSegmenterPromise = null;
-
-    async function getImageSegmenter() {
-      if (imageSegmenter) return imageSegmenter;
-      if (imageSegmenterPromise) return imageSegmenterPromise;
-
-      imageSegmenterPromise = (async () => {
-        try {
-          const resolveNamespace = () => {
-            if (window.FilesetResolver && window.ImageSegmenter) {
-              return { FilesetResolver: window.FilesetResolver, ImageSegmenter: window.ImageSegmenter };
-            }
-            const ns = window.mpTasksVision || window.Vision || (typeof Vision !== 'undefined' ? Vision : null);
-            if (ns && ns.FilesetResolver && ns.ImageSegmenter) return ns;
-            return null;
-          };
-
-          let ns = resolveNamespace();
-          if (!ns) {
-            await new Promise((resolve, reject) => {
-              const s = document.createElement('script');
-              s.src = 'vendor/mediapipe/vision_bundle.js';
-              s.onload = () => resolve();
-              s.onerror = (e) => reject(e);
-              document.head.appendChild(s);
-            });
-            ns = resolveNamespace();
-          }
-
-          if (!ns || !ns.FilesetResolver || !ns.ImageSegmenter) {
-            console.warn('[VideoBlur] MediaPipe Tasks Vision no disponible');
-            return null;
-          }
-
-          const vision = await ns.FilesetResolver.forVisionTasks('vendor/mediapipe/wasm');
-          try {
-            imageSegmenter = await ns.ImageSegmenter.createFromOptions(vision, {
-              baseOptions: {
-                modelAssetPath: 'vendor/mediapipe/selfie_segmenter.tflite',
-                delegate: 'GPU'
-              },
-              runningMode: 'VIDEO',
-              outputCategoryMask: true,
-              outputConfidenceMasks: false
             });
             console.log('[VideoBlur] ImageSegmenter inicializado (delegate: GPU)');
           } catch (gpuErr) {
@@ -11132,6 +11114,13 @@
         navigator.mediaDevices.addEventListener('devicechange', () => {
           console.log('[MediaDevices] Cambio de hardware detectado (USB/Bluetooth). Actualizando listas...');
           refreshMediaDeviceLists();
+          if (typeof currentVideoMode !== 'undefined' && currentVideoMode === 'p2p' && webrtcAudioEnabled) {
+            if (__eltStudentDeviceChangeTimer) clearTimeout(__eltStudentDeviceChangeTimer);
+            __eltStudentDeviceChangeTimer = setTimeout(() => {
+              __eltStudentDeviceChangeTimer = null;
+              recoverStudentP2PMicTrack('devicechange');
+            }, 600);
+          }
         });
       }
 
@@ -11688,6 +11677,7 @@
             p2pLocalStream.getAudioTracks().forEach(t => {
               t.enabled = Boolean(wantAudio);
               if (t._rawTrack) t._rawTrack.enabled = Boolean(wantAudio);
+              bindStudentMicTrackRecovery(t);
             });
             p2pLocalStream.getVideoTracks().forEach(t => { t.enabled = Boolean(wantVideo); });
             originalCamTrack = p2pLocalStream.getVideoTracks()[0] || null;
@@ -11708,6 +11698,7 @@
               aStream.getAudioTracks().forEach(t => {
                 t.enabled = true;
                 if (t._rawTrack) t._rawTrack.enabled = true;
+                bindStudentMicTrackRecovery(t);
                 p2pLocalStream.addTrack(t);
               });
               originalMicTrack = p2pLocalStream.getAudioTracks()[0] || null;
@@ -12699,17 +12690,20 @@
             const hasLiveAudio = p2pLocalStream && p2pLocalStream.getAudioTracks().some(t => t.readyState === 'live');
             if (!p2pLocalStream || !hasLiveAudio) {
               try {
+                const savedMicId = localStorage.getItem('elt_pref_mic_id') || '';
+                const audioConstraints = {
+                  echoCancellation: true,
+                  noiseSuppression: true,
+                  autoGainControl: false,
+                  channelCount: 1,
+                  sampleRate: { ideal: 48000 }
+                };
+                if (savedMicId && savedMicId !== 'default') {
+                  audioConstraints.deviceId = { ideal: savedMicId };
+                }
                 let micStream = null;
                 try {
-                  micStream = await navigator.mediaDevices.getUserMedia({
-                    audio: {
-                      echoCancellation: true,
-                      noiseSuppression: true,
-                      autoGainControl: false,
-                      channelCount: 1,
-                      sampleRate: { ideal: 48000 }
-                    }
-                  });
+                  micStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
                 } catch (mErr1) {
                   micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
                 }
@@ -12718,8 +12712,14 @@
                   if (!p2pLocalStream) {
                     p2pLocalStream = micStream;
                   } else {
+                    p2pLocalStream.getAudioTracks().forEach(oldT => {
+                      if (oldT.readyState !== 'live') {
+                        try { p2pLocalStream.removeTrack(oldT); } catch (e) {}
+                      }
+                    });
                     micStream.getAudioTracks().forEach(t => p2pLocalStream.addTrack(t));
                   }
+                  p2pLocalStream.getAudioTracks().forEach(t => bindStudentMicTrackRecovery(t));
                   originalMicTrack = p2pLocalStream.getAudioTracks()[0] || null;
                 }
               } catch (micFetchErr) {

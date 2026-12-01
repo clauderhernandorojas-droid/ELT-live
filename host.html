@@ -12569,6 +12569,13 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
             }
             updateRemotePeerCardMedia(remotePeerId);
           };
+          evt.track.onmute = () => {
+            updateRemotePeerCardMedia(remotePeerId);
+          };
+          evt.track.onended = () => {
+            try { remoteStream.removeTrack(evt.track); } catch (e) {}
+            updateRemotePeerCardMedia(remotePeerId);
+          };
         } else if (evt.streams && evt.streams[0]) {
           evt.streams[0].getTracks().forEach(t => {
             if (!remoteStream.getTracks().some(existing => existing.id === t.id)) {
@@ -13700,10 +13707,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         vidEl.setAttribute('autoplay', '');
         if (currentVideoMode === 'p2p' && peerObj.stream && vidEl.srcObject !== peerObj.stream) {
           vidEl.srcObject = peerObj.stream;
-          vidEl.muted = false;
-          if (typeof applyAudioOutputDevice === 'function') {
-            applyAudioOutputDevice(vidEl);
-          }
+          vidEl.muted = true;
         }
 
         if (!vidEl.__frameDetectionAttached) {
@@ -13742,6 +13746,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
       // Audio dedicado P2P en el Host para reproducción fluida aunque el video esté oculto
       if (currentVideoMode === 'p2p' && peerObj.stream && peerObj.stream.getAudioTracks().length > 0) {
+        if (vidEl) vidEl.muted = true;
         let p2pAudioEl = document.getElementById(`webrtc_audio_${peerId}`);
         if (!p2pAudioEl) {
           p2pAudioEl = document.createElement('audio');
@@ -13760,10 +13765,42 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         if (p2pAudioEl.srcObject !== peerObj.stream) {
           p2pAudioEl.srcObject = peerObj.stream;
         }
-        p2pAudioEl.play().catch(() => {});
+        if (typeof applyAudioOutputDevice === 'function') {
+          applyAudioOutputDevice(p2pAudioEl);
+        }
+        const playPromise = p2pAudioEl.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(err => {
+            if (err && err.name !== 'AbortError') {
+              console.warn('[P2P Host Audio] play() pendiente de interacción:', err.name || err);
+            }
+          });
+        }
       }
 
       syncHostScreenShareStage();
+    }
+
+    function unlockAllP2PRemoteAudioHost() {
+      if (currentVideoMode !== 'p2p') return;
+      document.querySelectorAll('audio[data-p2p-peer]').forEach(el => {
+        if (!el || !el.srcObject) return;
+        el.muted = false;
+        el.volume = 1.0;
+        if (typeof applyAudioOutputDevice === 'function') {
+          applyAudioOutputDevice(el);
+        }
+        if (el.paused) {
+          el.play().catch(() => {});
+        }
+      });
+    }
+
+    if (!window.__eltHostP2PAudioUnlockBound) {
+      window.__eltHostP2PAudioUnlockBound = true;
+      ['pointerdown', 'click', 'keydown', 'touchstart'].forEach(evtName => {
+        document.addEventListener(evtName, unlockAllP2PRemoteAudioHost, { passive: true });
+      });
     }
 
     function setupWebRTCSignaling(channel) {

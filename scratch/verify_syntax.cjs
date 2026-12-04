@@ -20,7 +20,7 @@ function checkFileScripts(filePath) {
     return;
   }
   const openIdx = content.indexOf('<script>');
-  const closeIdx = content.lastIndexOf('</script>');
+  const closeIdx = openIdx !== -1 ? content.indexOf('</script>', openIdx) : -1;
   if (openIdx !== -1 && closeIdx > openIdx) {
     const mainCode = content.slice(openIdx + 8, closeIdx);
     new vm.Script(mainCode, { filename: `${path.basename(filePath)}-main-script.js` });

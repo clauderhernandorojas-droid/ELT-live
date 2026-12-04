@@ -2189,16 +2189,79 @@
     });
 
     let activeSyncTimer = null;
+    let lastAppliedSubStateKey = '';
 
-    function syncStudentToSlide(target) {
+    function applyStudentDeckSubState(targetSlide, subState) {
+      if (!subState || typeof subState !== 'object' || !studentFrame) return;
+      const key = `${targetSlide || ''}:${JSON.stringify(subState)}`;
+      if (key === lastAppliedSubStateKey) return;
+      try {
+        const win = studentFrame.contentWindow;
+        if (!win) return;
+        window.isSyntheticTeacherAction = true;
+        try {
+          if (typeof win.setDeckState === 'function') {
+            win.setDeckState(Object.assign({ currentSlide: targetSlide }, subState));
+            lastAppliedSubStateKey = key;
+          } else if (typeof win.goToSlide === 'function') {
+            win.goToSlide(targetSlide, subState);
+            lastAppliedSubStateKey = key;
+          } else if (typeof win.show === 'function') {
+            win.show((Number(targetSlide) || 1) - 1, subState);
+            lastAppliedSubStateKey = key;
+          }
+        } finally {
+          setTimeout(() => { window.isSyntheticTeacherAction = false; }, 60);
+        }
+      } catch (e) {}
+    }
+
+    function applyStudentOptionalItemsState(expanded) {
+      if (typeof expanded !== 'boolean' || !studentFrame) return;
+      try {
+        const rootDoc = studentFrame.contentDocument || (studentFrame.contentWindow && studentFrame.contentWindow.document);
+        if (!rootDoc) return;
+        const docs = [rootDoc];
+        rootDoc.querySelectorAll('iframe').forEach(fr => {
+          try {
+            const sub = fr.contentDocument || (fr.contentWindow && fr.contentWindow.document);
+            if (sub) docs.push(sub);
+          } catch (e) {}
+        });
+        for (let i = 0; i < docs.length; i++) {
+          const btn = docs[i] && docs[i].getElementById ? docs[i].getElementById('btn-toggle-s3-optional') : null;
+          if (btn) {
+            const currentlyExpanded = btn.classList.contains('active') || /hide optional/i.test(btn.textContent || '');
+            if (currentlyExpanded !== expanded) {
+              window.isSyntheticTeacherAction = true;
+              try {
+                btn.click();
+              } finally {
+                setTimeout(() => { window.isSyntheticTeacherAction = false; }, 60);
+              }
+            }
+            break;
+          }
+        }
+      } catch (e) {}
+    }
+
+    function syncStudentToSlide(target, subState, optionalItemsExpanded) {
       if (!target) return;
       const currentDetected = getStudentSlideNumber();
       if (assignedSlide === target && currentDetected === target && !activeSyncTimer) {
-        // Ya estamos en la diapositiva asignada: no re-invocar win.show() para no resetear srcdoc, scroll ni tarjetas giradas
+        // Ya estamos en la diapositiva asignada: sincronizar solo sub-pasos internos y estado de ítems opcionales sin resetear scroll/srcdoc
+        if (subState && typeof subState === 'object') {
+          applyStudentDeckSubState(target, subState);
+        }
+        if (typeof optionalItemsExpanded === 'boolean') {
+          applyStudentOptionalItemsState(optionalItemsExpanded);
+        }
         return;
       }
       if (assignedSlide !== target) {
         latestPostMessageAnswers = [];
+        lastAppliedSubStateKey = '';
       }
       assignedSlide = target;
 
@@ -2224,6 +2287,12 @@
         const preCheck = getStudentSlideNumber();
         if (preCheck === target) {
           studentSlideBadge.textContent = `● Diapositiva ${preCheck}`;
+          if (subState && typeof subState === 'object') {
+            applyStudentDeckSubState(target, subState);
+          }
+          if (typeof optionalItemsExpanded === 'boolean') {
+            applyStudentOptionalItemsState(optionalItemsExpanded);
+          }
           injectLiveAnalytics(doc);
           activeSyncTimer = null;
           restoreStudentAnswersForSlide(preCheck);
@@ -2234,9 +2303,9 @@
         // Priorizar métodos directos de salto de diapositiva expuestos por el deck
         if (win) {
           if (typeof win.show === 'function') {
-            try { win.show(target - 1); } catch (e) {}
+            try { win.show(target - 1, subState); } catch (e) {}
           } else if (typeof win.goToSlide === 'function') {
-            try { win.goToSlide(target); } catch (e) {}
+            try { win.goToSlide(target, subState); } catch (e) {}
           } else if (typeof win.gotoSlide === 'function') {
             try { win.gotoSlide(target); } catch (e) {}
           } else if (typeof win.setSlide === 'function') {
@@ -2255,6 +2324,12 @@
 
         if (cur === target) {
           studentSlideBadge.textContent = `● Diapositiva ${cur}`;
+          if (subState && typeof subState === 'object') {
+            applyStudentDeckSubState(target, subState);
+          }
+          if (typeof optionalItemsExpanded === 'boolean') {
+            applyStudentOptionalItemsState(optionalItemsExpanded);
+          }
           injectLiveAnalytics(doc);
           activeSyncTimer = null;
           restoreStudentAnswersForSlide(cur);
@@ -2816,10 +2891,31 @@
     }
 
     let studentFieldsSyncDebounceTimer = null;
+    let hasPendingFieldsSync = false;
+
+    function flushPendingFieldsSync(doc) {
+      const hadTimer = Boolean(studentFieldsSyncDebounceTimer);
+      if (studentFieldsSyncDebounceTimer) {
+        clearTimeout(studentFieldsSyncDebounceTimer);
+        studentFieldsSyncDebounceTimer = null;
+      }
+      if (!hadTimer && !hasPendingFieldsSync) return false;
+      hasPendingFieldsSync = false;
+      if (!myChannel || !isAdmittedToClass) return false;
+      const fields = collectStudentLiveMirrorFields();
+      emitStudentLiveMirror('fields_sync', {
+        slide: getStudentSlideNumber() || assignedSlide || 1,
+        fields
+      });
+      return true;
+    }
+
     function triggerDebouncedFieldsSync() {
+      hasPendingFieldsSync = true;
       if (studentFieldsSyncDebounceTimer) clearTimeout(studentFieldsSyncDebounceTimer);
       studentFieldsSyncDebounceTimer = setTimeout(() => {
         studentFieldsSyncDebounceTimer = null;
+        hasPendingFieldsSync = false;
         if (!myChannel || !isAdmittedToClass) return;
         const fields = collectStudentLiveMirrorFields();
         emitStudentLiveMirror('fields_sync', {
@@ -2970,6 +3066,11 @@
         const isEditable = Boolean(el.isContentEditable || el.getAttribute?.('contenteditable') === 'true');
         if (tagName !== 'input' && tagName !== 'textarea' && tagName !== 'select' && !isEditable) return;
 
+        if (e.type === 'blur') {
+          hasPendingFieldsSync = true;
+          flushPendingFieldsSync(targetDoc);
+          return;
+        }
         triggerDebouncedFieldsSync();
       };
       targetDoc.addEventListener('input', onFieldEvent, true);
@@ -2997,7 +3098,13 @@
           const elRy = rect.height > 0 ? Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))) : 0.5;
           const inSubIframe = getIsInSubIframe();
 
-          emitStudentLiveMirror('click', {
+          const isCheckOrActionBtn = tagName === 'button' || type === 'submit' || type === 'button' || el.getAttribute?.('role') === 'button';
+          if (isCheckOrActionBtn) {
+            hasPendingFieldsSync = true;
+          }
+          const didFlushFields = flushPendingFieldsSync(targetDoc);
+
+          const clickPayload = {
             inSubIframe,
             isInnerViewer: inSubIframe,
             elIndex,
@@ -3012,7 +3119,13 @@
             text: (el.textContent || '').trim().slice(0, 80),
             elRx,
             elRy
-          });
+          };
+
+          if (didFlushFields) {
+            setTimeout(() => emitStudentLiveMirror('click', clickPayload), 35);
+          } else {
+            emitStudentLiveMirror('click', clickPayload);
+          }
         } catch (err) {}
       }, true);
 
@@ -4207,6 +4320,7 @@
 
       myChannel.on('broadcast', { event: 'LOAD_LESSON' }, ({ payload }) => {
         if (!isAdmittedToClass || !payload) return;
+        lastAppliedSubStateKey = '';
         if (payload.lessonTheme === 'day' || payload.lessonTheme === 'night') {
           currentStudentLessonTheme = payload.lessonTheme;
           try { localStorage.setItem('elt_deck_theme', payload.lessonTheme); } catch (e) {}
@@ -4214,6 +4328,12 @@
         loadLessonIntoStudent(payload.lessonId, payload.html, payload.targetSlide);
         if (payload.lessonTheme === 'day' || payload.lessonTheme === 'night') {
           setTimeout(() => applyStudentLessonTheme(payload.lessonTheme), 250);
+        }
+        if (payload.subState || typeof payload.optionalItemsExpanded === 'boolean') {
+          setTimeout(() => {
+            if (payload.subState) applyStudentDeckSubState(payload.targetSlide || 1, payload.subState);
+            if (typeof payload.optionalItemsExpanded === 'boolean') applyStudentOptionalItemsState(payload.optionalItemsExpanded);
+          }, 320);
         }
         if (typeof payload?.teacherGuidedMode === 'boolean') {
           applyTeacherGuidedModeUI(payload.teacherGuidedMode);
@@ -4224,7 +4344,7 @@
       myChannel.on('broadcast', { event: 'LOAD_LESSON_CHUNK' }, ({ payload }) => {
         if (!isAdmittedToClass || !payload || !payload.transferId) return;
         if (payload.lessonId && currentLoadedLessonId === payload.lessonId) {
-          if (typeof payload.targetSlide === 'number') syncStudentToSlide(payload.targetSlide);
+          if (typeof payload.targetSlide === 'number') syncStudentToSlide(payload.targetSlide, payload.subState, payload.optionalItemsExpanded);
           if (payload.lessonTheme === 'day' || payload.lessonTheme === 'night') applyStudentLessonTheme(payload.lessonTheme);
           return;
         }
@@ -4244,6 +4364,8 @@
             targetSlide: payload.targetSlide || 1,
             teacherGuidedMode: payload.teacherGuidedMode,
             lessonTheme: payload.lessonTheme,
+            subState: payload.subState,
+            optionalItemsExpanded: payload.optionalItemsExpanded,
             total,
             chunks: new Array(total),
             receivedCount: 0,
@@ -4258,6 +4380,7 @@
         if (entry.receivedCount === entry.total) {
           const fullHtml = entry.chunks.join('');
           incomingLessonChunks.delete(payload.transferId);
+          lastAppliedSubStateKey = '';
           console.log(`[ELT Live] Lección fragmentada reconstruida (${fullHtml.length} chars, ${entry.total} bloques).`);
           if (entry.lessonTheme === 'day' || entry.lessonTheme === 'night') {
             currentStudentLessonTheme = entry.lessonTheme;
@@ -4267,6 +4390,12 @@
           if (entry.lessonTheme === 'day' || entry.lessonTheme === 'night') {
             setTimeout(() => applyStudentLessonTheme(entry.lessonTheme), 250);
           }
+          if (entry.subState || typeof entry.optionalItemsExpanded === 'boolean') {
+            setTimeout(() => {
+              if (entry.subState) applyStudentDeckSubState(entry.targetSlide || 1, entry.subState);
+              if (typeof entry.optionalItemsExpanded === 'boolean') applyStudentOptionalItemsState(entry.optionalItemsExpanded);
+            }, 320);
+          }
           if (typeof entry.teacherGuidedMode === 'boolean') {
             applyTeacherGuidedModeUI(entry.teacherGuidedMode);
           }
@@ -4275,7 +4404,7 @@
 
       myChannel.on('broadcast', { event: 'SYNC_SLIDE_NUMBER' }, ({ payload }) => {
         if (!isAdmittedToClass) return;
-        syncStudentToSlide(payload.targetSlide);
+        syncStudentToSlide(payload.targetSlide, payload.subState, payload.optionalItemsExpanded);
         if (typeof payload?.teacherGuidedMode === 'boolean') {
           applyTeacherGuidedModeUI(payload.teacherGuidedMode);
         }
@@ -10440,6 +10569,19 @@
       if (track._rawTrack && !track._rawTrack._eltRecoveryBound) {
         track._rawTrack._eltRecoveryBound = true;
         track._rawTrack.addEventListener('ended', onTrackEnded);
+        track._rawTrack.addEventListener('mute', () => {
+          track._eltRawMuted = true;
+          if (typeof currentVideoMode === 'undefined' || currentVideoMode !== 'p2p' || !webrtcAudioEnabled) return;
+          console.warn('[P2P Student Audio] Micrófono físico silenciado por el sistema (rawTrack.onmute). Verificando recuperación...');
+          setTimeout(() => {
+            if (track._rawTrack && track._rawTrack.muted && webrtcAudioEnabled && currentVideoMode === 'p2p') {
+              recoverStudentP2PMicTrack('raw-muted');
+            }
+          }, 1200);
+        });
+        track._rawTrack.addEventListener('unmute', () => {
+          track._eltRawMuted = false;
+        });
       }
     }
 
@@ -10458,8 +10600,12 @@
             if (!hasSaved) targetMicId = 'default';
           } catch (e) {}
         }
-        const currentEndedOrMuted = !currentTrack || currentTrack.readyState !== 'live' || currentTrack.muted;
-        const currentDeviceId = currentTrack && typeof currentTrack.getSettings === 'function' ? (currentTrack.getSettings().deviceId || '') : '';
+        const rawTrackRef = currentTrack && currentTrack._rawTrack ? currentTrack._rawTrack : null;
+        const rawMuted = Boolean(rawTrackRef && rawTrackRef.muted);
+        const rawEnded = Boolean(rawTrackRef && rawTrackRef.readyState !== 'live');
+        const currentEndedOrMuted = !currentTrack || currentTrack.readyState !== 'live' || currentTrack.muted || rawMuted || rawEnded;
+        const settingsTrack = rawTrackRef || currentTrack;
+        const currentDeviceId = settingsTrack && typeof settingsTrack.getSettings === 'function' ? (settingsTrack.getSettings().deviceId || '') : '';
         const shouldSwitchToSaved = Boolean(savedMicId && targetMicId === savedMicId && currentDeviceId && currentDeviceId !== savedMicId);
         if (reason === 'devicechange' && !currentEndedOrMuted && !shouldSwitchToSaved) {
           return;
@@ -10927,27 +11073,6 @@
       const cy0 = Math.floor(h * 0.30), cy1 = Math.ceil(h * 0.70);
       const centerHigh = fracHigh(cx0, cy0, cx1, cy1);
       const cornerW = Math.max(2, Math.floor(w * 0.12)), cornerH = Math.max(2, Math.floor(h * 0.15));
-      const cornersHigh = (fracHigh(0, 0, cornerW, cornerH) + fracHigh(w - cornerW, 0, w, cornerH)) / 2;
-
-      const frameSaysHigh = centerHigh >= cornersHigh;
-      if (Math.abs(centerHigh - cornersHigh) > 0.2) {
-        if (frameSaysHigh) blurPolarityVotesHigh++; else blurPolarityVotesLow++;
-      }
-      if (blurPolarityVotesHigh + blurPolarityVotesLow >= BLUR_POLARITY_LOCK_FRAMES) {
-        blurMaskPersonIsHigh = blurPolarityVotesHigh >= blurPolarityVotesLow;
-        console.log('[VideoBlur] Polaridad de máscara bloqueada: persona =', blurMaskPersonIsHigh ? 'valores > 127' : 'valor 0');
-        return blurMaskPersonIsHigh;
-      }
-      return frameSaysHigh;
-    }
-
-    function renderBlurFrame() {
-      if (!isVideoBlurEnabled) return;
-      if (!blurSourceVideoEl || blurSourceVideoEl.readyState < 2 || blurSourceVideoEl.paused) return;
-
-      // Proporción nativa exacta del video
-      const vw = blurSourceVideoEl.videoWidth || 640;
-      const vh = blurSourceVideoEl.videoHeight || 480;
       if (blurCanvasEl.width !== vw || blurCanvasEl.height !== vh) {
         blurCanvasEl.width = vw;
         blurCanvasEl.height = vh;
@@ -11840,6 +11965,9 @@
           if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
             await ctx.resume().catch(() => {});
           }
+          if (ctx.state !== 'running') {
+            throw new Error('AudioContext en estado ' + ctx.state + ' (se requiere running para DF3)');
+          }
           await ctx.audioWorklet.addModule(workletUrl);
 
           workletNode = new AudioWorkletNode(ctx, 'elt-deepfilter3-processor', {
@@ -12666,10 +12794,14 @@
           }
           if (evt.track.kind === 'video') {
             webrtcPeers[remotePeerId].videoEnabled = true;
+          } else if (evt.track.kind === 'audio') {
+            console.log('[P2P Audio] Track remoto recibido en Estudiante:', { peerId: remotePeerId, name: webrtcPeers[remotePeerId]?.name, trackId: evt.track.id, readyState: evt.track.readyState, muted: evt.track.muted });
           }
           evt.track.onunmute = () => {
             if (evt.track.kind === 'video') {
               webrtcPeers[remotePeerId].videoEnabled = true;
+            } else if (evt.track.kind === 'audio') {
+              console.log('[P2P Audio] Track remoto activo (unmute) en Estudiante:', { peerId: remotePeerId, name: webrtcPeers[remotePeerId]?.name, trackId: evt.track.id });
             }
             updateStudentRemotePeerCardMedia(remotePeerId);
           };

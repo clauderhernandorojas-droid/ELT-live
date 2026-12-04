@@ -2198,12 +2198,52 @@
       return null;
     }
 
+    let lastBroadcastedSubStateKey = '';
+    let lastHostOptionalItemsExpanded = null;
+
+    function readHostDeckSubState() {
+      try {
+        const rootWin = hostFrame && hostFrame.contentWindow;
+        if (rootWin && typeof rootWin.getDeckState === 'function') {
+          const st = rootWin.getDeckState();
+          if (st && typeof st === 'object') {
+            return {
+              turnIndex: Number(st.turnIndex) || 0,
+              turnAnswerRevealed: Boolean(st.turnAnswerRevealed),
+              openTalkRevealedCount: Number(st.openTalkRevealedCount) || 0
+            };
+          }
+        }
+      } catch (e) {}
+      return null;
+    }
+
+    function readHostOptionalItemsExpanded() {
+      try {
+        const docs = typeof getAccessibleHostLessonDocs === 'function' ? getAccessibleHostLessonDocs() : [];
+        for (let i = 0; i < docs.length; i++) {
+          const btn = docs[i] && docs[i].getElementById ? docs[i].getElementById('btn-toggle-s3-optional') : null;
+          if (btn) {
+            const expanded = btn.classList.contains('active') || /hide optional/i.test(btn.textContent || '');
+            lastHostOptionalItemsExpanded = expanded;
+            return expanded;
+          }
+        }
+      } catch (e) {}
+      return lastHostOptionalItemsExpanded;
+    }
+
     function checkHostSlideChange() {
       const detected = readHostSlideNumber();
-      if (detected && detected !== currentSlide) {
-        currentSlide = detected;
+      const subState = readHostDeckSubState();
+      const subKey = subState ? JSON.stringify(subState) : '';
+      const slideChanged = Boolean(detected && detected !== currentSlide);
+      const subStateChanged = Boolean(subKey && subKey !== lastBroadcastedSubStateKey);
+      if (slideChanged || subStateChanged) {
+        if (detected) currentSlide = detected;
         if (currentSlideLabel) currentSlideLabel.textContent = currentSlide;
-        broadcastTargetSlide(currentSlide);
+        if (subKey) lastBroadcastedSubStateKey = subKey;
+        broadcastTargetSlide(currentSlide, subState);
       }
     }
 
@@ -2351,36 +2391,32 @@
           }
         }
 
-        // Actualizar inmediatamente currentSlide al target esperado y sincronizar
-        const applySlideUpdate = (newSlideNum) => {
+        // Actualizar inmediatamente currentSlide y subState reales y sincronizar
+        const applySlideUpdate = (newSlideNum, subStateObj) => {
           if (!newSlideNum || newSlideNum < 1) return;
           currentSlide = newSlideNum;
           if (currentSlideLabel) currentSlideLabel.textContent = currentSlide;
-          broadcastTargetSlide(currentSlide);
+          const resolvedSub = subStateObj !== undefined ? subStateObj : readHostDeckSubState();
+          if (resolvedSub) lastBroadcastedSubStateKey = JSON.stringify(resolvedSub);
+          broadcastTargetSlide(currentSlide, resolvedSub);
         };
 
-        applySlideUpdate(targetSlide);
+        const immediateDetected = readHostSlideNumber();
+        const immediateSubState = readHostDeckSubState();
+        applySlideUpdate(immediateDetected || targetSlide, immediateSubState);
 
-        setTimeout(() => {
+        const recheckHostNavState = () => {
           const detected = readHostSlideNumber();
-          if (detected && detected !== currentSlide) {
-            applySlideUpdate(detected);
+          const subState = readHostDeckSubState();
+          const subKey = subState ? JSON.stringify(subState) : '';
+          if ((detected && detected !== currentSlide) || (subKey && subKey !== lastBroadcastedSubStateKey)) {
+            applySlideUpdate(detected || currentSlide, subState);
           }
-        }, 50);
+        };
 
-        setTimeout(() => {
-          const detected = readHostSlideNumber();
-          if (detected && detected !== currentSlide) {
-            applySlideUpdate(detected);
-          }
-        }, 150);
-
-        setTimeout(() => {
-          const detected = readHostSlideNumber();
-          if (detected && detected !== currentSlide) {
-            applySlideUpdate(detected);
-          }
-        }, 300);
+        setTimeout(recheckHostNavState, 50);
+        setTimeout(recheckHostNavState, 150);
+        setTimeout(recheckHostNavState, 300);
       } finally {
         isClickingHostSlide = false;
       }
@@ -3075,15 +3111,33 @@
 
       // 1. Clics
       innerDoc.addEventListener('click', (e) => {
-        if (!isTeacherGuidedMode || !e.isTrusted) return;
-        resetTeacherInactivityTimer();
-        const selector = buildUniqueDomSelector(e.target, innerDoc);
+        if (!e.isTrusted) return;
+        const actionEl = e.target && e.target.closest
+          ? (e.target.closest('button, [role="button"], [id]') || e.target)
+          : e.target;
+        const actionId = (actionEl && actionEl.id) ? String(actionEl.id) : '';
+        const actionTxt = (actionEl && actionEl.textContent) ? String(actionEl.textContent).trim() : '';
+        const isOptionalToggle = actionId === 'btn-toggle-s3-optional' ||
+          /optional items|optional reinforcement|ítems opcionales|items opcionales/i.test(actionTxt);
+
+        if (!isTeacherGuidedMode && !isOptionalToggle) return;
+        if (isTeacherGuidedMode) resetTeacherInactivityTimer();
+
+        const selector = buildUniqueDomSelector(actionEl, innerDoc);
         if (!selector || !roomChannel) return;
         roomChannel.send({
           type: 'broadcast',
           event: 'TEACHER_ACTION',
-          payload: { action: 'click', selector, isInnerViewer, slide: currentSlide }
+          payload: { action: 'click', selector, isInnerViewer, slide: currentSlide, isOptionalToggle }
         });
+        if (isOptionalToggle) {
+          setTimeout(() => {
+            const expanded = readHostOptionalItemsExpanded();
+            if (typeof expanded === 'boolean') {
+              broadcastTargetSlide(currentSlide);
+            }
+          }, 40);
+        }
       }, true);
 
       // 2. Scroll con throttle (detecta columnas independientes y contenedores de diapositivas)
@@ -3238,6 +3292,8 @@
 
     function injectIntoHost(html) {
       if (hostFrame) hostFrame.remove();
+      lastBroadcastedSubStateKey = '';
+      lastHostOptionalItemsExpanded = null;
       hostFrame = document.createElement('iframe');
       hostFrame.id = 'hostFrame';
       hostFrame.className = 'w-full h-full border-0 bg-white';
@@ -3248,53 +3304,39 @@
       const cleanedHtml = stripStrayLiteralNewlinesFromHtml(html || '');
       const safeHtml = cleanedHtml.replace(/(<iframe\b[^>]*?)\s+sandbox\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '$1');
 
-      const doc = hostFrame.contentWindow.document;
-      doc.open();
-      doc.write(safeHtml);
-      doc.close();
-
-      statusBadge.classList.remove('hidden');
-      const btnGuided = document.getElementById('btnToggleTeacherGuided');
-      if (btnGuided) btnGuided.classList.remove('hidden');
-      const btnTheme = document.getElementById('btnToggleLessonTheme');
-      if (btnTheme) btnTheme.classList.remove('hidden');
-      updateHostLessonThemeBtnUI();
-      const bannerGuided = document.getElementById('teacherGuidedBanner');
-      if (bannerGuided && isTeacherGuidedMode) bannerGuided.classList.remove('hidden');
-      if (typeof syncHostVideoGalleryMode === 'function') {
-        syncHostVideoGalleryMode();
-      }
-
-      setTimeout(() => {
+      const attachHostFrameBindings = () => {
         try {
           const docs = getAccessibleHostLessonDocs();
           docs.forEach(innerDoc => {
             optimizeLessonLayout(innerDoc);
             applyThemeToDoc(innerDoc, currentLessonTheme);
             bindTeacherActionCapture(innerDoc);
-            innerDoc.addEventListener('click', () => {
-              setTimeout(checkHostSlideChange, 40);
-              setTimeout(checkHostSlideChange, 150);
-            });
-            innerDoc.addEventListener('keydown', (e) => {
-              if (!e.isTrusted) return;
-              const el = innerDoc.activeElement;
-              const tag = (el && el.tagName || '').toUpperCase();
-              const isTyping = (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable);
-              if (!isTyping) {
-                if (e.key === 'ArrowRight' || e.key === 'PageDown') {
-                  e.preventDefault();
-                  e.stopImmediatePropagation();
-                  clickButtonInHost('NEXT');
-                } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
-                  e.preventDefault();
-                  e.stopImmediatePropagation();
-                  clickButtonInHost('PREV');
+            if (!innerDoc.__eltHostNavListenersBound) {
+              innerDoc.__eltHostNavListenersBound = true;
+              innerDoc.addEventListener('click', () => {
+                setTimeout(checkHostSlideChange, 40);
+                setTimeout(checkHostSlideChange, 150);
+              });
+              innerDoc.addEventListener('keydown', (e) => {
+                if (!e.isTrusted) return;
+                const el = innerDoc.activeElement;
+                const tag = (el && el.tagName || '').toUpperCase();
+                const isTyping = (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable);
+                if (!isTyping) {
+                  if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                    clickButtonInHost('NEXT');
+                  } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+                    e.preventDefault();
+                    e.stopImmediatePropagation();
+                    clickButtonInHost('PREV');
+                  }
                 }
-              }
-              setTimeout(checkHostSlideChange, 40);
-              setTimeout(checkHostSlideChange, 150);
-            }, true);
+                setTimeout(checkHostSlideChange, 40);
+                setTimeout(checkHostSlideChange, 150);
+              }, true);
+            }
           });
 
           // Enganchar además cualquier sub-iframe (#viewer) cuando termine de cargar
@@ -3316,7 +3358,28 @@
             });
           }
         } catch (e) {}
-      }, 300);
+      };
+
+      hostFrame.addEventListener('load', attachHostFrameBindings);
+
+      const doc = hostFrame.contentWindow.document;
+      doc.open();
+      doc.write(safeHtml);
+      doc.close();
+
+      statusBadge.classList.remove('hidden');
+      const btnGuided = document.getElementById('btnToggleTeacherGuided');
+      if (btnGuided) btnGuided.classList.remove('hidden');
+      const btnTheme = document.getElementById('btnToggleLessonTheme');
+      if (btnTheme) btnTheme.classList.remove('hidden');
+      updateHostLessonThemeBtnUI();
+      const bannerGuided = document.getElementById('teacherGuidedBanner');
+      if (bannerGuided && isTeacherGuidedMode) bannerGuided.classList.remove('hidden');
+      if (typeof syncHostVideoGalleryMode === 'function') {
+        syncHostVideoGalleryMode();
+      }
+
+      setTimeout(attachHostFrameBindings, 300);
 
       if (monitorInterval) clearInterval(monitorInterval);
       monitorInterval = setInterval(checkHostSlideChange, 250);
@@ -3345,12 +3408,15 @@
       reader.readAsText(file);
     });
 
-    function broadcastTargetSlide(num) {
+    function broadcastTargetSlide(num, explicitSubState) {
       if (!roomChannel) return;
+      const subState = explicitSubState !== undefined ? explicitSubState : readHostDeckSubState();
+      const optionalItemsExpanded = readHostOptionalItemsExpanded();
+      if (subState) lastBroadcastedSubStateKey = JSON.stringify(subState);
       roomChannel.send({
         type: 'broadcast',
         event: 'SYNC_SLIDE_NUMBER',
-        payload: { targetSlide: num, teacherGuidedMode: isTeacherGuidedMode, lessonTheme: currentLessonTheme }
+        payload: { targetSlide: num, teacherGuidedMode: isTeacherGuidedMode, lessonTheme: currentLessonTheme, subState, optionalItemsExpanded }
       });
       renderStudentsDashboard();
       if (isTeacherGuidedMode) {
@@ -3367,13 +3433,15 @@
       const targetSlideNow = currentSlide;
       const guidedNow = isTeacherGuidedMode;
       const themeNow = currentLessonTheme;
+      const subStateNow = readHostDeckSubState();
+      const optionalNow = readHostOptionalItemsExpanded();
 
       if (htmlToSend.length <= CHUNK_SIZE) {
         try {
           await roomChannel.send({
             type: 'broadcast',
             event: 'LOAD_LESSON',
-            payload: { lessonId: targetLessonId, html: htmlToSend, targetSlide: targetSlideNow, teacherGuidedMode: guidedNow, lessonTheme: themeNow }
+            payload: { lessonId: targetLessonId, html: htmlToSend, targetSlide: targetSlideNow, teacherGuidedMode: guidedNow, lessonTheme: themeNow, subState: subStateNow, optionalItemsExpanded: optionalNow }
           });
         } catch (e) {}
         return;
@@ -3399,7 +3467,9 @@
               chunk,
               targetSlide: targetSlideNow,
               teacherGuidedMode: guidedNow,
-              lessonTheme: themeNow
+              lessonTheme: themeNow,
+              subState: subStateNow,
+              optionalItemsExpanded: optionalNow
             }
           });
         } catch (e) {
@@ -3416,10 +3486,12 @@
       if (slideSyncHeartbeatInterval) clearInterval(slideSyncHeartbeatInterval);
       slideSyncHeartbeatInterval = setInterval(() => {
         if (roomChannel && rawLessonHTML && currentSlide) {
+          const subState = readHostDeckSubState();
+          const optionalItemsExpanded = readHostOptionalItemsExpanded();
           roomChannel.send({
             type: 'broadcast',
             event: 'SYNC_SLIDE_NUMBER',
-            payload: { targetSlide: currentSlide, isHeartbeat: true, teacherGuidedMode: isTeacherGuidedMode, lessonTheme: currentLessonTheme }
+            payload: { targetSlide: currentSlide, isHeartbeat: true, teacherGuidedMode: isTeacherGuidedMode, lessonTheme: currentLessonTheme, subState, optionalItemsExpanded }
           });
         }
       }, 5000);
@@ -12498,6 +12570,9 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
             await ctx.resume().catch(() => {});
           }
+          if (ctx.state !== 'running') {
+            throw new Error('AudioContext en estado ' + ctx.state + ' (se requiere running para DF3)');
+          }
           await ctx.audioWorklet.addModule(workletUrl);
 
           workletNode = new AudioWorkletNode(ctx, 'elt-deepfilter3-processor', {
@@ -13021,10 +13096,14 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           }
           if (evt.track.kind === 'video') {
             webrtcPeers[remotePeerId].videoEnabled = true;
+          } else if (evt.track.kind === 'audio') {
+            console.log('[P2P Audio] Track remoto recibido en Host:', { peerId: remotePeerId, name: webrtcPeers[remotePeerId]?.name, trackId: evt.track.id, readyState: evt.track.readyState, muted: evt.track.muted });
           }
           evt.track.onunmute = () => {
             if (evt.track.kind === 'video') {
               webrtcPeers[remotePeerId].videoEnabled = true;
+            } else if (evt.track.kind === 'audio') {
+              console.log('[P2P Audio] Track remoto activo (unmute) en Host:', { peerId: remotePeerId, name: webrtcPeers[remotePeerId]?.name, trackId: evt.track.id });
             }
             updateRemotePeerCardMedia(remotePeerId);
           };
@@ -14218,6 +14297,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         p2pAudioEl.volume = 1.0;
         if (p2pAudioEl.srcObject !== peerObj.stream) {
           p2pAudioEl.srcObject = peerObj.stream;
+          console.log('[P2P Audio] Track remoto reproduciendo en Host:', { peerId, name: peerObj.name, audioTracks: peerObj.stream.getAudioTracks().length, sinkId: p2pAudioEl.sinkId || 'default' });
         }
         if (typeof applyAudioOutputDevice === 'function') {
           applyAudioOutputDevice(p2pAudioEl);

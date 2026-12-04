@@ -254,6 +254,7 @@ if (typeof TextDecoder === 'undefined') {
   const DEFAULT_FRAME_SIZE = 480; // 10 ms @ 48 kHz
   const REALTIME_BUDGET_MS = 9.0; // budget per 10 ms frame
   const MAX_CONSECUTIVE_BAD_BLOCKS = 5;
+  const MAX_NO_INPUT_BLOCKS = 150; // ~400 ms @ 48 kHz (128 samples/quantum)
 
   class EltDeepFilter3Processor extends AudioWorkletProcessor {
     constructor(options) {
@@ -271,6 +272,8 @@ if (typeof TextDecoder === 'undefined') {
       this.fallbackSent = false;
       this.consecutiveBadBlocks = 0;
       this.pendingUnderrun = false;
+      this.noInputBlocks = 0;
+      this.prevInRingCount = 0;
       this.lastOutputSample = 0;
       this.fadeInTotal = 32;
       this.fadeInRemaining = 0;
@@ -344,10 +347,25 @@ if (typeof TextDecoder === 'undefined') {
       }
 
       try {
-        if (input) {
+        if (input && input.length > 0) {
+          const beforeCount = this.inRing.count;
           for (let i = 0; i < input.length; i++) {
             this.inRing.push(input[i]);
           }
+          if (this.inRing.count > beforeCount || this.inRing.count >= this.frameSize) {
+            this.noInputBlocks = 0;
+          } else {
+            this.noInputBlocks++;
+          }
+        } else {
+          this.noInputBlocks++;
+        }
+
+        if (!this.primed && this.noInputBlocks >= MAX_NO_INPUT_BLOCKS) {
+          this.triggerFallback('no-input-samples', 0, 'Sin muestras de entrada en ~400 ms');
+          if (input) output.set(input);
+          else output.fill(0);
+          return true;
         }
 
         const fSize = this.frameSize;

@@ -561,6 +561,10 @@
         </div>
       </div>
       <div class="flex items-center gap-2">
+        <button id="btnToggleStudentTheme" type="button" onclick="window.toggleStudentLessonTheme && window.toggleStudentLessonTheme()" class="bg-slate-800/90 hover:bg-slate-700 text-amber-300 text-[11px] font-bold px-2.5 py-1 rounded-lg border border-slate-700 transition shadow-sm flex items-center gap-1 cursor-pointer" title="Cambiar entre Modo Claro y Modo Oscuro">
+          <span id="studentThemeBtnIcon">☀️</span>
+          <span id="studentThemeBtnLabel">Modo Claro</span>
+        </button>
         <button id="toggleWhiteboardBtn" class="bg-slate-800/90 hover:bg-slate-700 text-slate-200 text-[11px] font-bold px-2.5 py-1 rounded-lg border border-slate-700 transition shadow-sm flex items-center gap-1">
           <span>🎨 Pizarra Blanca</span>
         </button>
@@ -1519,61 +1523,90 @@
       });
     }
 
-    const ELT_CONTRAST_GUARD_CSS = `
-      :root, html, body { color-scheme: light only !important; color: #0f172a; }
-      button:not([class*="bg-indigo-6"]):not([class*="bg-indigo-7"]):not([class*="bg-blue-6"]):not([class*="bg-blue-7"]):not([class*="bg-emerald-6"]):not([class*="bg-green-6"]):not([class*="bg-rose-6"]):not([class*="bg-red-6"]):not([class*="bg-slate-8"]):not([class*="bg-slate-9"]):not([class*="bg-gray-8"]):not([class*="bg-gray-9"]):not([class*="bg-black"]):not(.selected):not(.active):not([aria-pressed="true"]),
-      [role="button"]:not([class*="bg-indigo-6"]):not([class*="bg-blue-6"]):not([class*="bg-emerald-6"]):not([class*="bg-slate-8"]):not([class*="bg-slate-9"]):not(.selected):not(.active):not([aria-pressed="true"]),
-      .option:not(.selected):not(.active):not([aria-pressed="true"]),
-      .option-btn:not(.selected):not(.active):not([aria-pressed="true"]),
-      .choice:not(.selected):not(.active):not([aria-pressed="true"]) {
-        color: #0f172a;
-      }
-    `;
+    const ELT_CONTRAST_GUARD_CSS = ``;
 
     function ensureLessonContrastGuard(doc) {
       if (!doc) return;
       try {
-        const head = doc.head || doc.getElementsByTagName('head')[0] || doc.documentElement;
-        if (head) {
-          if (!doc.querySelector('meta[name="color-scheme"]')) {
-            const meta = doc.createElement('meta');
-            meta.name = 'color-scheme';
-            meta.content = 'light only';
-            head.insertBefore(meta, head.firstChild);
-          }
-          if (!doc.getElementById('elt-contrast-guard')) {
-            const st = doc.createElement('style');
-            st.id = 'elt-contrast-guard';
-            st.textContent = ELT_CONTRAST_GUARD_CSS;
-            head.appendChild(st);
-          }
-        }
-        // Verificación de contraste computado: corregir botones con texto blanco sobre fondo claro
+        const oldStyle = doc.getElementById('elt-contrast-guard');
+        if (oldStyle && oldStyle.parentNode) oldStyle.parentNode.removeChild(oldStyle);
+        const oldMeta = doc.querySelector('meta[name="color-scheme"][content="light only"]');
+        if (oldMeta && oldMeta.parentNode) oldMeta.parentNode.removeChild(oldMeta);
+
         const win = doc.defaultView;
-        if (win && typeof win.getComputedStyle === 'function' && doc.body) {
-          const parseRgb = (str) => {
-            const m = String(str || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/i);
-            if (!m) return null;
-            return { r: +m[1], g: +m[2], b: +m[3], a: m[4] !== undefined ? +m[4] : 1 };
-          };
-          const lum = (c) => (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255;
-          const btns = doc.querySelectorAll('button, [role="button"], .option, .option-btn, .choice');
-          for (let i = 0; i < btns.length; i++) {
-            const el = btns[i];
-            const cs = win.getComputedStyle(el);
-            const fg = parseRgb(cs.color);
-            const bg = parseRgb(cs.backgroundColor);
-            const isLightBg = !bg || bg.a < 0.25 || lum(bg) > 0.72;
-            const isLightFg = fg && lum(fg) > 0.78;
-            if (isLightBg && isLightFg) {
-              el.style.setProperty('color', '#0f172a', 'important');
-            }
+        if (!win || typeof win.getComputedStyle !== 'function' || !doc.body) return;
+
+        const parseRgb = (str) => {
+          const m = String(str || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/i);
+          if (!m) return null;
+          return { r: +m[1], g: +m[2], b: +m[3], a: m[4] !== undefined ? +m[4] : 1 };
+        };
+        const lum = (c) => (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255;
+
+        const getEffectiveBg = (node) => {
+          let cur = node;
+          while (cur && cur.nodeType === 1) {
+            const bg = parseRgb(win.getComputedStyle(cur).backgroundColor);
+            if (bg && bg.a >= 0.25) return bg;
+            cur = cur.parentElement;
+          }
+          const bodyBg = parseRgb(win.getComputedStyle(doc.body).backgroundColor);
+          if (bodyBg && bodyBg.a >= 0.25) return bodyBg;
+          const htmlBg = doc.documentElement ? parseRgb(win.getComputedStyle(doc.documentElement).backgroundColor) : null;
+          return (htmlBg && htmlBg.a >= 0.25) ? htmlBg : null;
+        };
+
+        const bodyBg = getEffectiveBg(doc.body);
+        const isDarkLesson = Boolean(bodyBg && lum(bodyBg) < 0.45);
+
+        const btns = doc.querySelectorAll('button, [role="button"], .option, .option-btn, .choice');
+        for (let i = 0; i < btns.length; i++) {
+          const el = btns[i];
+          // Limpiar siempre cualquier color inline previo aplicado por el guardia
+          if (el.dataset && el.dataset.eltContrastGuarded === '1') {
+            el.style.removeProperty('color');
+            delete el.dataset.eltContrastGuarded;
+          }
+          if (isDarkLesson) continue;
+          if (el.classList.contains('step-dot') || el.classList.contains('option-btn') || el.classList.contains('reveal-ans-btn')) {
+            continue;
+          }
+          const cs = win.getComputedStyle(el);
+          const fg = parseRgb(cs.color);
+          const effBg = getEffectiveBg(el);
+          const isLightBg = Boolean(effBg && lum(effBg) > 0.72);
+          const isLightFg = Boolean(fg && lum(fg) > 0.78);
+          if (isLightBg && isLightFg) {
+            el.style.setProperty('color', '#0f172a', 'important');
+            if (el.dataset) el.dataset.eltContrastGuarded = '1';
           }
         }
       } catch (e) {}
     }
 
     let currentStudentLessonTheme = 'night';
+    try {
+      const savedStudentTheme = localStorage.getItem('elt_student_theme') || localStorage.getItem('elt_deck_theme');
+      if (savedStudentTheme === 'day' || savedStudentTheme === 'night') {
+        currentStudentLessonTheme = savedStudentTheme;
+      }
+    } catch (e) {}
+
+    function updateStudentThemeBtnUI() {
+      const btn = document.getElementById('btnToggleStudentTheme');
+      const iconEl = document.getElementById('studentThemeBtnIcon');
+      const labelEl = document.getElementById('studentThemeBtnLabel');
+      const isDay = currentStudentLessonTheme === 'day';
+      if (document.body) {
+        document.body.classList.toggle('elt-student-day-mode', isDay);
+      }
+      if (!btn) return;
+      if (iconEl) iconEl.textContent = isDay ? '🌙' : '☀️';
+      if (labelEl) labelEl.textContent = isDay ? 'Modo Oscuro' : 'Modo Claro';
+      btn.className = isDay
+        ? 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 text-[11px] font-bold px-2.5 py-1 rounded-lg border border-amber-400/70 transition shadow-sm flex items-center gap-1 cursor-pointer'
+        : 'bg-slate-800/90 hover:bg-slate-700 text-amber-300 text-[11px] font-bold px-2.5 py-1 rounded-lg border border-slate-700 transition shadow-sm flex items-center gap-1 cursor-pointer';
+    }
 
     function applyStudentThemeToDoc(doc, mode) {
       if (!doc || !doc.body) return;
@@ -1593,13 +1626,18 @@
         if (doc.defaultView && doc.defaultView.localStorage) {
           doc.defaultView.localStorage.setItem('elt_deck_theme', isDay ? 'day' : 'night');
         }
+        ensureLessonContrastGuard(doc);
       } catch (e) {}
     }
 
     function applyStudentLessonTheme(mode) {
       if (mode !== 'day' && mode !== 'night') return;
       currentStudentLessonTheme = mode;
-      try { localStorage.setItem('elt_deck_theme', mode); } catch (e) {}
+      try {
+        localStorage.setItem('elt_student_theme', mode);
+        localStorage.setItem('elt_deck_theme', mode);
+      } catch (e) {}
+      updateStudentThemeBtnUI();
       try {
         const rootDoc = studentFrame ? (studentFrame.contentDocument || (studentFrame.contentWindow && studentFrame.contentWindow.document)) : null;
         if (!rootDoc) return;
@@ -1611,6 +1649,17 @@
           } catch (e) {}
         });
       } catch (e) {}
+    }
+
+    window.toggleStudentLessonTheme = function() {
+      const nextMode = currentStudentLessonTheme === 'day' ? 'night' : 'day';
+      applyStudentLessonTheme(nextMode);
+    };
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', updateStudentThemeBtnUI);
+    } else {
+      updateStudentThemeBtnUI();
     }
 
     function applyStudentCleanStyleToDoc(doc) {

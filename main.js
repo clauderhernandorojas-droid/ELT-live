@@ -1,4 +1,4 @@
-const { app, BrowserWindow, session, ipcMain, desktopCapturer } = require('electron');
+const { app, BrowserWindow, session, ipcMain, desktopCapturer, dialog } = require('electron');
 const path = require('path');
 
 let mainWindow = null;
@@ -56,6 +56,22 @@ function createWindow() {
 
   mainWindow.on('unmaximize', () => {
     mainWindow?.webContents.send('window:stateChange', 'restored');
+  });
+
+  mainWindow.on('close', (e) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'question',
+      buttons: ['Cancelar', 'Cerrar aplicación'],
+      defaultId: 0,
+      cancelId: 0,
+      title: 'Cerrar ELT Live',
+      message: '¿Cerrar ELT Live?',
+      detail: 'Si tienes una clase o sala en curso, se desconectará para todos los participantes.'
+    });
+    if (choice === 0) {
+      e.preventDefault();
+    }
   });
 
   mainWindow.on('closed', () => {

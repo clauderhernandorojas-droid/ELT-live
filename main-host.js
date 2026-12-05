@@ -1,4 +1,4 @@
-const { app, BrowserWindow, session, ipcMain, desktopCapturer, shell, screen, globalShortcut } = require('electron');
+const { app, BrowserWindow, session, ipcMain, desktopCapturer, shell, screen, globalShortcut, dialog } = require('electron');
 const { execFile, spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -14,7 +14,8 @@ let floatingShareState = {
   videoEnabled: false,
   sourceName: '',
   participantsVisible: false,
-  annotateOpen: false
+  annotateOpen: false,
+  unreadChatCount: 0
 };
 
 function getOwnElectronMediaSourceIds() {
@@ -328,7 +329,7 @@ function showFloatingShareBar() {
   try {
     hideFloatingShareBar();
     const workArea = screen.getPrimaryDisplay().workArea;
-    const barWidth = 540;
+    const barWidth = 620;
     const barHeight = 52;
     const x = Math.round(workArea.x + (workArea.width - barWidth) / 2);
     const y = Math.round(workArea.y + workArea.height - 64);
@@ -370,7 +371,7 @@ function showFloatingShareBar() {
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
     -webkit-app-region: drag;
     transition: all 0.22s ease;
-    max-width: 532px;
+    max-width: 612px;
   }
   #barRoot.collapsed {
     background: rgba(15, 23, 42, 0.62);
@@ -391,6 +392,19 @@ function showFloatingShareBar() {
   .btn.muted { background: rgba(239, 68, 68, 0.2); border-color: rgba(248, 113, 113, 0.55); color: #fecaca; }
   .btn.stop { background: #dc2626; border-color: #f87171; color: #fff; }
   .btn.stop:hover { background: #ef4444; }
+  .btn.has-unread { border-color: rgba(56, 189, 248, 0.75); background: rgba(14, 116, 144, 0.35); color: #e0f2fe; }
+  .chat-badge {
+    display: none; align-items: center; justify-content: center;
+    min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px;
+    background: #ef4444; color: #fff; font-size: 9px; font-weight: 800; line-height: 1;
+    box-shadow: 0 0 6px rgba(239, 68, 68, 0.7);
+  }
+  .chat-badge.show { display: inline-flex; }
+  .pill-chat-dot {
+    display: none; width: 8px; height: 8px; border-radius: 50%;
+    background: #ef4444; box-shadow: 0 0 8px #ef4444; flex-shrink: 0;
+  }
+  .pill-chat-dot.show { display: inline-block; }
   .dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 8px #22c55e; flex-shrink: 0; }
   .pill-only { display: none; align-items: center; gap: 8px; color: #dcfce7; font-size: 11px; font-weight: 700; }
   .pill-stop {
@@ -410,10 +424,12 @@ function showFloatingShareBar() {
     <button id="btnCam" class="btn full-only" title="Encender / Apagar Cámara">📹 Cám</button>
     <button id="btnAnnotate" class="btn full-only" title="Anotar sobre pantalla">✏️ Anotar</button>
     <button id="btnCams" class="btn full-only" title="Mostrar / Ocultar Miniaturas">👥 Cámaras</button>
+    <button id="btnChat" class="btn full-only" title="Abrir Chat sin detener compartir pantalla">💬 Chat <span id="chatBadge" class="chat-badge"></span></button>
     <button id="btnStop" class="btn stop full-only" title="Dejar de compartir pantalla">■ Dejar de compartir</button>
     <div class="pill-only">
       <span class="dot"></span>
       <span>Compartiendo</span>
+      <span id="pillChatDot" class="pill-chat-dot" title="Tienes mensajes nuevos en el chat"></span>
       <button id="btnPillStop" class="pill-stop">Detener</button>
     </div>
   </div>
@@ -423,6 +439,9 @@ function showFloatingShareBar() {
     const btnCam = document.getElementById('btnCam');
     const btnAnnotate = document.getElementById('btnAnnotate');
     const btnCams = document.getElementById('btnCams');
+    const btnChat = document.getElementById('btnChat');
+    const chatBadge = document.getElementById('chatBadge');
+    const pillChatDot = document.getElementById('pillChatDot');
     const btnStop = document.getElementById('btnStop');
     const btnPillStop = document.getElementById('btnPillStop');
     let hideTimer = null;
@@ -445,6 +464,7 @@ function showFloatingShareBar() {
     btnCam.addEventListener('click', () => window.electronAPI?.sendFloatingBarAction?.('toggle-cam'));
     btnAnnotate.addEventListener('click', () => window.electronAPI?.sendFloatingBarAction?.('toggle-annotate'));
     btnCams.addEventListener('click', () => window.electronAPI?.sendFloatingBarAction?.('toggle-participants'));
+    btnChat.addEventListener('click', () => window.electronAPI?.sendFloatingBarAction?.('open-chat'));
     btnStop.addEventListener('click', () => window.electronAPI?.sendFloatingBarAction?.('stop-share'));
     btnPillStop.addEventListener('click', (e) => { e.stopPropagation(); window.electronAPI?.sendFloatingBarAction?.('stop-share'); });
 
@@ -459,6 +479,18 @@ function showFloatingShareBar() {
       btnCam.classList.toggle('muted', !st.videoEnabled);
 
       btnCams.classList.toggle('active', Boolean(st.participantsVisible));
+
+      const unread = Math.max(0, Number(st.unreadChatCount) || 0);
+      btnChat.classList.toggle('has-unread', unread > 0);
+      if (unread > 0) {
+        chatBadge.textContent = unread > 99 ? '99+' : String(unread);
+        chatBadge.classList.add('show');
+        pillChatDot.classList.add('show');
+      } else {
+        chatBadge.textContent = '';
+        chatBadge.classList.remove('show');
+        pillChatDot.classList.remove('show');
+      }
 
       if (st.annotateOpen) {
         btnAnnotate.textContent = '✏️ Cerrar anotación';
@@ -1409,6 +1441,22 @@ function createWindow() {
     mainWindow?.webContents.send('window:stateChange', 'restored');
   });
 
+  mainWindow.on('close', (e) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: 'question',
+      buttons: ['Cancelar', 'Cerrar aplicación'],
+      defaultId: 0,
+      cancelId: 0,
+      title: 'Cerrar ELT Live',
+      message: '¿Cerrar ELT Live?',
+      detail: 'Si tienes una clase o sala en curso, se desconectará para todos los participantes.'
+    });
+    if (choice === 0) {
+      e.preventDefault();
+    }
+  });
+
   mainWindow.on('closed', () => {
     hideShareBorderWindow();
     hideFloatingShareBar();
@@ -1614,6 +1662,15 @@ function setupIPCHandlers() {
         if (mainWindow.isMinimized()) mainWindow.restore();
         mainWindow.show();
         mainWindow.focus();
+      }
+      return true;
+    }
+    if (action === 'open-chat') {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+        mainWindow.webContents.send('floating-bar-action', 'open-chat');
       }
       return true;
     }

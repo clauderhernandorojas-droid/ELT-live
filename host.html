@@ -830,6 +830,10 @@
         <span>🎨 Pizarra Blanca</span>
       </button>
 
+      <button id="btn-video-only-mode" type="button" onclick="window.toggleHostVideoOnlyMode && window.toggleHostVideoOnlyMode()" class="hidden bg-slate-800/90 hover:bg-slate-700 text-slate-200 text-[11px] font-bold px-2.5 py-1 rounded-lg border border-slate-700 flex items-center gap-1.5 transition cursor-pointer" title="Ocultar temporalmente la lección para ver solo cámaras en pantalla completa sin perder el progreso">
+        <span>🎥 Solo Cámaras</span>
+      </button>
+
       <!-- Botón Breakout Rooms (Grupos) en Cabecera -->
       <button id="headerBreakoutBtn" type="button" class="bg-slate-800/90 hover:bg-slate-700 text-slate-200 text-[11px] font-bold px-2.5 py-1 rounded-lg border border-slate-700 flex items-center gap-1.5 transition cursor-pointer relative" title="Salas para grupos pequeños (Breakout Rooms)">
         <i class="fa-solid fa-shapes text-xs text-indigo-400"></i>
@@ -1515,9 +1519,9 @@
                 </div>
                 <span id="bottomShareLabel" class="text-[10px] text-slate-300 font-medium mt-0.5">Share</span>
               </button>
-              <button id="bottomShareAudioToggleBtn" type="button" onclick="window.toggleIncludeSystemAudio && window.toggleIncludeSystemAudio(event)" class="flex flex-col items-center justify-center px-2 py-1 rounded-lg transition cursor-pointer border border-emerald-400/60 bg-emerald-500/20 text-emerald-300" title="Audio del sistema al compartir: ACTIVADO (clic para cambiar)">
-                <i id="bottomShareAudioToggleIcon" class="fa-solid fa-volume-high text-xs"></i>
-                <span id="bottomShareAudioToggleLabel" class="text-[9px] font-bold mt-0.5 whitespace-nowrap">🔊 Audio</span>
+              <button id="bottomShareAudioToggleBtn" type="button" aria-pressed="false" onclick="window.toggleIncludeSystemAudio && window.toggleIncludeSystemAudio(event)" class="flex flex-col items-center justify-center px-2 py-1 rounded-lg transition cursor-pointer border border-transparent bg-transparent text-slate-400 hover:text-white" title="Audio del sistema al compartir: DESACTIVADO (clic para activar)">
+                <i id="bottomShareAudioToggleIcon" class="fa-solid fa-volume-xmark text-xs"></i>
+                <span id="bottomShareAudioToggleLabel" class="text-[9px] font-bold mt-0.5 whitespace-nowrap">🔇 Audio</span>
               </button>
             </div>
 
@@ -1540,7 +1544,7 @@
     </div>
 
     <!-- COLUMNA DERECHA (Panel Lateral Fijo de arriba a abajo hasta el borde inferior exacto de la pantalla) -->
-    <aside id="hostRightSidebar" class="w-[355px] min-w-[260px] max-w-[75vw] bg-slate-950 border-l border-slate-800 flex flex-col overflow-hidden h-full relative flex-shrink-0">
+    <aside id="hostRightSidebar" class="w-[355px] min-w-[260px] max-w-[75vw] bg-slate-950 border-l border-slate-800 flex flex-col overflow-hidden h-full relative z-[60] flex-shrink-0">
       <!-- Controlador de redimensionamiento horizontal del panel lateral -->
       <div id="zmSidebarResizeLeft" class="absolute top-0 bottom-0 left-0 w-1.5 cursor-ew-resize hover:bg-[#0e72ed]/60 transition z-30" title="Arrastrar para ajustar el ancho del panel lateral"></div>
 
@@ -3396,6 +3400,7 @@
         lessonId = file.name + "_" + file.size + "_" + Date.now();
         currentSlide = 1;
         currentSlideLabel.textContent = "1";
+        isVideoOnlyMode = false;
         Object.keys(studentsState).forEach(name => {
           studentsState[name].slideHistory = {};
           studentsState[name].officialScoreHistory = {};
@@ -3416,7 +3421,7 @@
       roomChannel.send({
         type: 'broadcast',
         event: 'SYNC_SLIDE_NUMBER',
-        payload: { targetSlide: num, teacherGuidedMode: isTeacherGuidedMode, lessonTheme: currentLessonTheme, subState, optionalItemsExpanded }
+        payload: { targetSlide: num, teacherGuidedMode: isTeacherGuidedMode, lessonTheme: currentLessonTheme, subState, optionalItemsExpanded, videoOnlyMode: isVideoOnlyMode }
       });
       renderStudentsDashboard();
       if (isTeacherGuidedMode) {
@@ -3441,7 +3446,7 @@
           await roomChannel.send({
             type: 'broadcast',
             event: 'LOAD_LESSON',
-            payload: { lessonId: targetLessonId, html: htmlToSend, targetSlide: targetSlideNow, teacherGuidedMode: guidedNow, lessonTheme: themeNow, subState: subStateNow, optionalItemsExpanded: optionalNow }
+            payload: { lessonId: targetLessonId, html: htmlToSend, targetSlide: targetSlideNow, teacherGuidedMode: guidedNow, lessonTheme: themeNow, subState: subStateNow, optionalItemsExpanded: optionalNow, videoOnlyMode: isVideoOnlyMode }
           });
         } catch (e) {}
         return;
@@ -3469,7 +3474,8 @@
               teacherGuidedMode: guidedNow,
               lessonTheme: themeNow,
               subState: subStateNow,
-              optionalItemsExpanded: optionalNow
+              optionalItemsExpanded: optionalNow,
+              videoOnlyMode: isVideoOnlyMode
             }
           });
         } catch (e) {
@@ -3491,7 +3497,7 @@
           roomChannel.send({
             type: 'broadcast',
             event: 'SYNC_SLIDE_NUMBER',
-            payload: { targetSlide: currentSlide, isHeartbeat: true, teacherGuidedMode: isTeacherGuidedMode, lessonTheme: currentLessonTheme, subState, optionalItemsExpanded }
+            payload: { targetSlide: currentSlide, isHeartbeat: true, teacherGuidedMode: isTeacherGuidedMode, lessonTheme: currentLessonTheme, subState, optionalItemsExpanded, videoOnlyMode: isVideoOnlyMode }
           });
         }
       }, 5000);
@@ -6265,7 +6271,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
     
     // ==================== MOTOR VECTORIAL 1:1 SOBRE PANTALLA COMPARTIDA + AUDIO DEL SISTEMA ====================
-    let includeSystemAudio = true;
+    let includeSystemAudio = false;
     let screenAudioTrack = null;
     let screenStream = null;
     let isSharingScreen = false;
@@ -6281,6 +6287,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       const modalCheckbox = document.getElementById('zoomPickerAudioCheckbox');
       if (modalCheckbox) modalCheckbox.checked = Boolean(includeSystemAudio);
       if (btn) {
+        btn.setAttribute('aria-pressed', includeSystemAudio ? 'true' : 'false');
         if (includeSystemAudio) {
           btn.className = 'flex flex-col items-center justify-center px-2 py-1 rounded-lg transition cursor-pointer border border-emerald-400/60 bg-emerald-500/20 text-emerald-300';
           btn.title = 'Audio del sistema al compartir: ACTIVADO (clic para desactivar)';
@@ -6421,7 +6428,8 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           videoEnabled: typeof webrtcVideoEnabled !== 'undefined' ? Boolean(webrtcVideoEnabled) : false,
           sourceName: selectedSourceName || '',
           participants: isSharingScreen ? collectFloatingParticipantsSnapshot() : [],
-          saItems: Array.isArray(saItems) ? saItems : []
+          saItems: Array.isArray(saItems) ? saItems : [],
+          unreadChatCount: typeof zmUnreadCount !== 'undefined' ? (Number(zmUnreadCount) || 0) : 0
         });
       } catch (e) {}
     }
@@ -6523,6 +6531,9 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           document.getElementById('screenAnnotateUndoBtn')?.click();
         } else if (action === 'annotate:clear') {
           document.getElementById('screenAnnotateClearBtn')?.click();
+        } else if (action === 'open-chat') {
+          if (typeof toggleChatPanel === 'function') toggleChatPanel(true);
+          try { syncElectronFloatingShareState(); } catch (e) {}
         } else if (action === 'stop-share') {
           if (typeof window.stopScreenShare === 'function') window.stopScreenShare();
         }
@@ -8067,6 +8078,16 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
     function toggleWhiteboardView(forceState) {
       wbIsOpen = typeof forceState === 'boolean' ? forceState : !wbIsOpen;
+      if (wbIsOpen && typeof isVideoOnlyMode !== 'undefined' && isVideoOnlyMode) {
+        isVideoOnlyMode = false;
+        if (roomChannel) {
+          roomChannel.send({
+            type: 'broadcast',
+            event: 'VIDEO_ONLY_MODE',
+            payload: { active: false }
+          });
+        }
+      }
       whiteboardView.classList.toggle('hidden', !wbIsOpen);
       const toggleBtn = document.getElementById('toggleWhiteboardBtn');
       const syncBanner = document.getElementById('wbSyncBannerText');
@@ -9412,7 +9433,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       }
     }
 
-    function toggleChatPanel() {
+    function toggleChatPanel(forceOpen) {
       // Si el panel lateral derecho está colapsado, restaurarlo primero
       if (hostRightSidebar && hostRightSidebar.classList.contains('hidden')) {
         setHostSidebarCollapsed(false);
@@ -9422,7 +9443,10 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           window.switchHostSidebarTab('chat');
           zmIsHidden = false;
           zmIsMinimized = false;
+          zmUnreadCount = 0;
           updateChatLayoutMode();
+          try { syncElectronFloatingShareState(); } catch (e) {}
+          if (zmChatInput) setTimeout(() => zmChatInput.focus(), 40);
           return;
         }
       }
@@ -9433,11 +9457,12 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         zmChatBody.classList.contains('hidden') ||
         (!zmIsFloating && zmChatDockSlot.classList.contains('hidden'));
 
-      if (isCurrentlyClosedOrCollapsed) {
+      if (forceOpen === true || isCurrentlyClosedOrCollapsed) {
         zmIsHidden = false;
         zmIsMinimized = false;
         zmUnreadCount = 0;
         updateChatLayoutMode();
+        try { syncElectronFloatingShareState(); } catch (e) {}
         if (zmChatInput) setTimeout(() => zmChatInput.focus(), 40);
       } else {
         zmIsHidden = true;
@@ -10051,9 +10076,10 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
             badge.classList.remove('hidden');
           }
         }
-        if (zmIsMinimized || zmIsHidden) {
+        if (zmIsMinimized || zmIsHidden || (typeof isSharingScreen !== 'undefined' && isSharingScreen && (document.hidden || !document.hasFocus()))) {
           zmUnreadCount++;
           updateChatLayoutMode();
+          try { syncElectronFloatingShareState(); } catch (e) {}
         }
         renderChatMessages();
       }
@@ -14847,7 +14873,14 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       });
     }
 
-    window.addEventListener('beforeunload', () => {
+    window.addEventListener('beforeunload', (e) => {
+      if (typeof roomPin !== 'undefined' && roomPin && typeof roomChannel !== 'undefined' && roomChannel) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+
+    window.addEventListener('pagehide', () => {
       if (livekitRoom) {
         try { livekitRoom.disconnect(); } catch (e) {}
       }
@@ -15592,25 +15625,70 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
     };
 
     // ==================== SINCRONIZACIÓN DE MODO GALERÍA TIPO ZOOM EN HOST ====================
+    let isVideoOnlyMode = false;
+
+    function updateHostVideoOnlyBtnUI() {
+      const btn = document.getElementById('btn-video-only-mode');
+      if (!btn) return;
+      const hasUnderlyingDidactic = Boolean(
+        (typeof rawLessonHTML !== 'undefined' && rawLessonHTML) ||
+        (typeof wbIsOpen !== 'undefined' && wbIsOpen)
+      );
+      if (!hasUnderlyingDidactic) {
+        btn.classList.add('hidden');
+        return;
+      }
+      btn.classList.remove('hidden');
+      if (isVideoOnlyMode) {
+        btn.innerHTML = '<span>📄 Volver a Lección</span>';
+        btn.className = 'bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg border border-indigo-400 flex items-center gap-1.5 transition cursor-pointer shadow-sm';
+      } else {
+        btn.innerHTML = '<span>🎥 Solo Cámaras</span>';
+        btn.className = 'bg-slate-800/90 hover:bg-slate-700 text-slate-200 text-[11px] font-bold px-2.5 py-1 rounded-lg border border-slate-700 flex items-center gap-1.5 transition cursor-pointer';
+      }
+    }
+
+    window.toggleHostVideoOnlyMode = function(forceState) {
+      const next = typeof forceState === 'boolean' ? forceState : !isVideoOnlyMode;
+      isVideoOnlyMode = next;
+      updateHostVideoOnlyBtnUI();
+      syncHostVideoGalleryMode();
+      if (roomChannel) {
+        roomChannel.send({
+          type: 'broadcast',
+          event: 'VIDEO_ONLY_MODE',
+          payload: { active: isVideoOnlyMode }
+        });
+      }
+    };
+
     function syncHostVideoGalleryMode() {
       const strip = document.getElementById('webrtcVideoStrip');
       const expandedBody = document.getElementById('webrtcStripExpandedBody');
       const emptyNotice = document.getElementById('emptyNotice');
       const hostFrameContainer = document.getElementById('hostFrameContainer');
+      const wbViewEl = document.getElementById('whiteboardView');
       const leftWorkspaceColumn = document.getElementById('leftWorkspaceColumn');
       const remoteCardsContainer = document.getElementById('webrtcRemoteCards');
       if (!strip) return;
 
-      const hasDidacticContent = Boolean(
+      const hasUnderlyingDidactic = Boolean(
         (typeof rawLessonHTML !== 'undefined' && rawLessonHTML) ||
         (typeof wbIsOpen !== 'undefined' && wbIsOpen)
       );
+      if (!hasUnderlyingDidactic && isVideoOnlyMode) {
+        isVideoOnlyMode = false;
+      }
+      updateHostVideoOnlyBtnUI();
+
+      const hasDidacticContent = !isVideoOnlyMode && hasUnderlyingDidactic;
 
       if (!hasDidacticContent) {
         // MODO GALERÍA: Ocupa toda el área didáctica central sobre fondo oscuro
         strip.classList.add('gallery-mode');
         if (emptyNotice) emptyNotice.classList.add('hidden');
         if (hostFrameContainer) hostFrameContainer.style.display = 'none';
+        if (wbViewEl) wbViewEl.style.display = 'none';
         if (leftWorkspaceColumn) {
           leftWorkspaceColumn.classList.remove('bg-white');
           leftWorkspaceColumn.classList.add('bg-[#0a0c10]');
@@ -15663,6 +15741,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         strip.classList.remove('gallery-mode', 'gallery-count-1', 'gallery-count-2', 'gallery-count-3', 'gallery-count-4', 'gallery-count-many');
         if (expandedBody) expandedBody.classList.remove('gallery-count-1', 'gallery-count-2', 'gallery-count-3', 'gallery-count-4', 'gallery-count-many');
         if (hostFrameContainer) hostFrameContainer.style.display = '';
+        if (wbViewEl) wbViewEl.style.display = '';
         if (leftWorkspaceColumn) {
           leftWorkspaceColumn.classList.remove('bg-[#0a0c10]');
           leftWorkspaceColumn.classList.add('bg-white');

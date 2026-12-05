@@ -1140,7 +1140,7 @@
       </div>
 
       <!-- COLUMNA DERECHA: Panel Acoplado de Chat Estilo Zoom (de arriba a abajo hasta el borde inferior exacto de la pantalla) -->
-      <aside id="zmChatDockSlot" class="hidden relative w-[325px] h-full flex-shrink-0 flex flex-col border-l border-[#2c2e33] bg-[#1a1a1a]">
+      <aside id="zmChatDockSlot" class="hidden relative z-[60] w-[325px] h-full flex-shrink-0 flex flex-col border-l border-[#2c2e33] bg-[#1a1a1a]">
         <!-- Tirador izquierdo para redimensionar el ancho del panel acoplado -->
         <div id="zmChatDockResizeLeft" class="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-[#0e72ed]/60 z-40 transition-colors" title="Arrastra para ajustar el ancho del panel del chat"></div>
         <div id="zmChatWindow" class="relative w-full h-full flex flex-col bg-[#1a1a1a] text-[#e4e6eb] select-none overflow-hidden">
@@ -1736,10 +1736,8 @@
               box-sizing: border-box !important;
               touch-action: pan-y !important;
             }
-            @media (max-width: 768px) {
-              body {
-                padding-bottom: 72px !important;
-              }
+            body {
+              padding-bottom: 84px !important;
             }
           `;
 
@@ -4387,6 +4385,10 @@
         if (typeof payload?.teacherGuidedMode === 'boolean') {
           applyTeacherGuidedModeUI(payload.teacherGuidedMode);
         }
+        if (typeof payload?.videoOnlyMode === 'boolean') {
+          isStudentVideoOnlyMode = payload.videoOnlyMode;
+          if (typeof syncVideoGalleryMode === 'function') syncVideoGalleryMode();
+        }
       });
 
       const incomingLessonChunks = new Map();
@@ -4395,6 +4397,10 @@
         if (payload.lessonId && currentLoadedLessonId === payload.lessonId) {
           if (typeof payload.targetSlide === 'number') syncStudentToSlide(payload.targetSlide, payload.subState, payload.optionalItemsExpanded);
           if (payload.lessonTheme === 'day' || payload.lessonTheme === 'night') applyStudentLessonTheme(payload.lessonTheme);
+          if (typeof payload.videoOnlyMode === 'boolean' && payload.videoOnlyMode !== isStudentVideoOnlyMode) {
+            isStudentVideoOnlyMode = payload.videoOnlyMode;
+            if (typeof syncVideoGalleryMode === 'function') syncVideoGalleryMode();
+          }
           return;
         }
         const total = Number(payload.total) || 0;
@@ -4415,6 +4421,7 @@
             lessonTheme: payload.lessonTheme,
             subState: payload.subState,
             optionalItemsExpanded: payload.optionalItemsExpanded,
+            videoOnlyMode: payload.videoOnlyMode,
             total,
             chunks: new Array(total),
             receivedCount: 0,
@@ -4448,6 +4455,10 @@
           if (typeof entry.teacherGuidedMode === 'boolean') {
             applyTeacherGuidedModeUI(entry.teacherGuidedMode);
           }
+          if (typeof entry.videoOnlyMode === 'boolean') {
+            isStudentVideoOnlyMode = entry.videoOnlyMode;
+            if (typeof syncVideoGalleryMode === 'function') syncVideoGalleryMode();
+          }
         }
       });
 
@@ -4462,11 +4473,23 @@
             applyStudentLessonTheme(payload.lessonTheme);
           }
         }
+        if (typeof payload?.videoOnlyMode === 'boolean' && payload.videoOnlyMode !== isStudentVideoOnlyMode) {
+          isStudentVideoOnlyMode = payload.videoOnlyMode;
+          if (typeof syncVideoGalleryMode === 'function') syncVideoGalleryMode();
+        }
       });
 
       myChannel.on('broadcast', { event: 'LESSON_THEME_SYNC' }, ({ payload }) => {
         if (!isAdmittedToClass || !payload) return;
         applyStudentLessonTheme(payload.theme);
+      });
+
+      myChannel.on('broadcast', { event: 'VIDEO_ONLY_MODE' }, ({ payload }) => {
+        if (!isAdmittedToClass) return;
+        isStudentVideoOnlyMode = Boolean(payload?.active);
+        if (typeof syncVideoGalleryMode === 'function') {
+          syncVideoGalleryMode();
+        }
       });
 
       myChannel.on('broadcast', { event: 'TEACHER_MODE_STATE' }, ({ payload }) => {
@@ -5894,7 +5917,8 @@
           videoEnabled: typeof webrtcVideoEnabled !== 'undefined' ? Boolean(webrtcVideoEnabled) : false,
           sourceName: selectedSourceName || '',
           participants: isSharingScreen ? collectFloatingParticipantsSnapshot() : [],
-          saItems: Array.isArray(saItems) ? saItems : []
+          saItems: Array.isArray(saItems) ? saItems : [],
+          unreadChatCount: typeof zmUnreadCount !== 'undefined' ? (Number(zmUnreadCount) || 0) : 0
         });
       } catch (e) {}
     }
@@ -5996,6 +6020,9 @@
           document.getElementById('screenAnnotateUndoBtn')?.click();
         } else if (action === 'annotate:clear') {
           document.getElementById('screenAnnotateClearBtn')?.click();
+        } else if (action === 'open-chat') {
+          if (typeof toggleChatPanel === 'function') toggleChatPanel(true);
+          try { syncElectronFloatingShareState(); } catch (e) {}
         } else if (action === 'stop-share') {
           if (typeof window.stopScreenShare === 'function') window.stopScreenShare();
         }
@@ -8878,7 +8905,7 @@
       }
     }
 
-    function toggleChatPanel() {
+    function toggleChatPanel(forceOpen) {
       const isCurrentlyClosedOrCollapsed =
         zmIsHidden ||
         zmIsMinimized ||
@@ -8886,11 +8913,12 @@
         zmChatBody.classList.contains('hidden') ||
         (!zmIsFloating && zmChatDockSlot.classList.contains('hidden'));
 
-      if (isCurrentlyClosedOrCollapsed) {
+      if (forceOpen === true || isCurrentlyClosedOrCollapsed) {
         zmIsHidden = false;
         zmIsMinimized = false;
         zmUnreadCount = 0;
         updateChatLayoutMode();
+        try { syncElectronFloatingShareState(); } catch (e) {}
         if (zmChatInput) setTimeout(() => zmChatInput.focus(), 40);
       } else {
         zmIsHidden = true;
@@ -9442,9 +9470,10 @@
           zmPrivateTabs.push(m.sender);
           renderPrivateChatTabs();
         }
-        if (zmIsMinimized || zmIsHidden) {
+        if (zmIsMinimized || zmIsHidden || (typeof isSharingScreen !== 'undefined' && isSharingScreen && (document.hidden || !document.hasFocus()))) {
           zmUnreadCount++;
           updateChatLayoutMode();
+          try { syncElectronFloatingShareState(); } catch (e) {}
         }
         renderChatMessages();
       }
@@ -10881,49 +10910,6 @@
       pop.style.bottom = 'auto';
       pop.style.left = `${Math.round(left)}px`;
       pop.style.right = 'auto';
-      pop.style.transform = 'none';
-    }
-
-    let popoverVuMeterRafId = null;
-
-    function stopPopoverVuMeter() {
-      if (popoverVuMeterRafId !== null) {
-        cancelAnimationFrame(popoverVuMeterRafId);
-        popoverVuMeterRafId = null;
-      }
-      const fill = document.getElementById('popoverVuMeterFill');
-      const pctEl = document.getElementById('popoverVuMeterPct');
-      if (fill) fill.style.width = '0%';
-      if (pctEl) pctEl.textContent = '0%';
-    }
-
-    function startPopoverVuMeter() {
-      stopPopoverVuMeter();
-      let smoothLevel = 0;
-      const tick = () => {
-        const pop = document.getElementById('mediaDevicesPopover');
-        const extras = document.getElementById('popoverAudioExtrasGroup');
-        if (!pop || pop.classList.contains('hidden') || !extras || extras.classList.contains('hidden')) {
-          stopPopoverVuMeter();
-          return;
-        }
-        const rawLevel = typeof window._eltGetVoiceLevel === 'function' ? window._eltGetVoiceLevel() : 0;
-        smoothLevel = smoothLevel * 0.65 + rawLevel * 0.35;
-        const pct = Math.min(100, Math.max(0, Math.round(smoothLevel * 100)));
-        const fill = document.getElementById('popoverVuMeterFill');
-        const pctEl = document.getElementById('popoverVuMeterPct');
-        if (fill) fill.style.width = pct + '%';
-        if (pctEl) pctEl.textContent = pct + '%';
-        popoverVuMeterRafId = requestAnimationFrame(tick);
-      };
-      popoverVuMeterRafId = requestAnimationFrame(tick);
-    }
-
-    function syncPopoverMicGainUI() {
-      const slider = document.getElementById('popoverMicGainSlider');
-      const valEl = document.getElementById('popoverMicGainValue');
-      const saved = parseFloat(localStorage.getItem('elt_pref_mic_gain') || '1.05');
-      const clamped = Number.isFinite(saved) ? Math.min(2.0, Math.max(0.8, saved)) : 1.0;
       const pct = Math.round(clamped * 100);
       if (slider) slider.value = String(pct);
       if (valEl) valEl.textContent = pct + '%';
@@ -14669,7 +14655,14 @@
       });
     }
 
-    window.addEventListener('beforeunload', () => {
+    window.addEventListener('beforeunload', (e) => {
+      if (typeof isAdmittedToClass !== 'undefined' && isAdmittedToClass && typeof currentRoomPin !== 'undefined' && currentRoomPin && typeof myChannel !== 'undefined' && myChannel) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
+
+    window.addEventListener('pagehide', () => {
       try {
         if (myChannel) {
           myChannel.send({
@@ -14944,8 +14937,13 @@
     
     // ==================== MODO GALERÍA TIPO ZOOM / COMPACTO AUTOMÁTICO ====================
     let isGalleryModeActive = false;
+    let isStudentVideoOnlyMode = false;
 
     function hasActiveSharedContent() {
+      if (typeof isStudentVideoOnlyMode !== 'undefined' && isStudentVideoOnlyMode) {
+        return false;
+      }
+
       // 1. Hay lección interactiva .html realmente cargada (no simplemente que el iframe exista)
       const hasLesson = Boolean(
         (typeof hasLoadedLesson !== 'undefined' && hasLoadedLesson) ||

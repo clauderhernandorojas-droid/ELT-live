@@ -10368,7 +10368,47 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
     window.addEventListener('click', () => {
       zmContextMenu.classList.add('hidden');
-      setActiveWbTool('select');
+      document.getElementById('zmChatEmojiPicker')?.classList.add('hidden');
+    });
+
+    async function pasteImageDataUrlToWhiteboard(dataUrl, width, height, targetWorldPt) {
+      pushWbHistory();
+      const pt = targetWorldPt || wbLastMouseWorldPt || { x: 1900, y: 1900 };
+      let w = width || 0;
+      let h = height || 0;
+      if (!w || !h) {
+        await new Promise((resolve) => {
+          const im = new Image();
+          im.onload = () => {
+            w = im.naturalWidth || 240;
+            h = im.naturalHeight || 180;
+            resolve();
+          };
+          im.onerror = () => {
+            w = 240;
+            h = 180;
+            resolve();
+          };
+          im.src = dataUrl;
+        });
+      }
+      if (w > 320 || h > 320) {
+        const ratio = Math.min(320 / w, 320 / h);
+        w = Math.max(40, Math.round(w * ratio));
+        h = Math.max(40, Math.round(h * ratio));
+      }
+      const newItem = {
+        id: 'wb_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
+        type: 'image',
+        x: Math.round(pt.x),
+        y: Math.round(pt.y),
+        width: w,
+        height: h,
+        _aspectCorrected: true,
+        src: dataUrl
+      };
+      upsertWbItemLocal(newItem);
+      setSingleWbSelection(newItem.id);
       renderWhiteboardAll();
       broadcastWbItemUpsert(newItem);
     }

@@ -44,7 +44,9 @@
     "icon": "assets/icon.ico",
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true
     }
   },
   "dependencies": {

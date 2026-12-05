@@ -2,6 +2,7 @@ const { app, BrowserWindow, session, ipcMain, desktopCapturer, dialog } = requir
 const path = require('path');
 
 let mainWindow = null;
+let isForceClosing = false;
 
 function createWindow() {
   mainWindow = new BrowserWindow({
@@ -59,7 +60,8 @@ function createWindow() {
   });
 
   mainWindow.on('close', (e) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (isForceClosing || !mainWindow || mainWindow.isDestroyed()) return;
+    e.preventDefault();
     const choice = dialog.showMessageBoxSync(mainWindow, {
       type: 'question',
       buttons: ['Cancelar', 'Cerrar aplicación'],
@@ -69,8 +71,9 @@ function createWindow() {
       message: '¿Cerrar ELT Live?',
       detail: 'Si tienes una clase o sala en curso, se desconectará para todos los participantes.'
     });
-    if (choice === 0) {
-      e.preventDefault();
+    if (choice === 1) {
+      isForceClosing = true;
+      mainWindow.destroy();
     }
   });
 

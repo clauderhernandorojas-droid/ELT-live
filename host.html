@@ -6422,6 +6422,16 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
     function syncElectronFloatingShareState() {
       try {
+        const chatMessages = (typeof zmMessages !== 'undefined' && Array.isArray(zmMessages))
+          ? zmMessages.slice(-60).map(m => ({
+              id: m.id,
+              sender: m.sender || '',
+              target: m.target || 'Everyone',
+              text: m.text || '',
+              time: m.time || '',
+              hasAttachment: Boolean(m.image || m.file)
+            }))
+          : [];
         window.electronAPI?.updateFloatingShareState?.({
           active: Boolean(isSharingScreen),
           audioEnabled: typeof webrtcAudioEnabled !== 'undefined' ? Boolean(webrtcAudioEnabled) : false,
@@ -6429,7 +6439,8 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           sourceName: selectedSourceName || '',
           participants: isSharingScreen ? collectFloatingParticipantsSnapshot() : [],
           saItems: Array.isArray(saItems) ? saItems : [],
-          unreadChatCount: typeof zmUnreadCount !== 'undefined' ? (Number(zmUnreadCount) || 0) : 0
+          unreadChatCount: typeof zmUnreadCount !== 'undefined' ? (Number(zmUnreadCount) || 0) : 0,
+          chatMessages
         });
       } catch (e) {}
     }
@@ -6533,6 +6544,17 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           document.getElementById('screenAnnotateClearBtn')?.click();
         } else if (action === 'open-chat') {
           if (typeof toggleChatPanel === 'function') toggleChatPanel(true);
+          try { syncElectronFloatingShareState(); } catch (e) {}
+        } else if (action === 'floating-chat-read') {
+          if (typeof zmUnreadCount !== 'undefined') zmUnreadCount = 0;
+          if (typeof updateChatLayoutMode === 'function') updateChatLayoutMode();
+          try { syncElectronFloatingShareState(); } catch (e) {}
+        } else if (action && typeof action === 'object' && action.type === 'floating-chat-send') {
+          const textToSend = String(action.text || '').trim();
+          if (textToSend && typeof zmChatInput !== 'undefined' && zmChatInput && typeof sendChatMessage === 'function') {
+            zmChatInput.value = textToSend;
+            sendChatMessage();
+          }
           try { syncElectronFloatingShareState(); } catch (e) {}
         } else if (action === 'stop-share') {
           if (typeof window.stopScreenShare === 'function') window.stopScreenShare();
@@ -10082,6 +10104,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           try { syncElectronFloatingShareState(); } catch (e) {}
         }
         renderChatMessages();
+        try { syncElectronFloatingShareState(); } catch (e) {}
       }
     }
 
@@ -10107,6 +10130,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       zmChatInput.style.height = '';
       setChatAttachment(null);
       renderChatMessages();
+      try { syncElectronFloatingShareState(); } catch (e) {}
 
       if (roomChannel) {
         broadcastChatMessageWithChunking(roomChannel, newMsg);
@@ -10344,47 +10368,6 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
     window.addEventListener('click', () => {
       zmContextMenu.classList.add('hidden');
-      document.getElementById('zmChatEmojiPicker').classList.add('hidden');
-    });
-
-    async function pasteImageDataUrlToWhiteboard(dataUrl, width, height, targetWorldPt) {
-      pushWbHistory();
-      const pt = targetWorldPt || wbLastMouseWorldPt || { x: 1900, y: 1900 };
-      let w = width || 0;
-      let h = height || 0;
-      if (!w || !h) {
-        await new Promise((resolve) => {
-          const im = new Image();
-          im.onload = () => {
-            w = im.naturalWidth || 240;
-            h = im.naturalHeight || 180;
-            resolve();
-          };
-          im.onerror = () => {
-            w = 240;
-            h = 180;
-            resolve();
-          };
-          im.src = dataUrl;
-        });
-      }
-      if (w > 320 || h > 320) {
-        const ratio = Math.min(320 / w, 320 / h);
-        w = Math.max(40, Math.round(w * ratio));
-        h = Math.max(40, Math.round(h * ratio));
-      }
-      const newItem = {
-        id: 'wb_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-        type: 'image',
-        x: Math.round(pt.x),
-        y: Math.round(pt.y),
-        width: w,
-        height: h,
-        _aspectCorrected: true,
-        src: dataUrl
-      };
-      upsertWbItemLocal(newItem);
-      setSingleWbSelection(newItem.id);
       setActiveWbTool('select');
       renderWhiteboardAll();
       broadcastWbItemUpsert(newItem);
@@ -14874,6 +14857,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
     }
 
     window.addEventListener('beforeunload', (e) => {
+      if (window.electronAPI) return;
       if (typeof roomPin !== 'undefined' && roomPin && typeof roomChannel !== 'undefined' && roomChannel) {
         e.preventDefault();
         e.returnValue = '';

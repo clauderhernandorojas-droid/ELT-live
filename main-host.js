@@ -4,9 +4,11 @@ const path = require('path');
 const fs = require('fs');
 
 let mainWindow = null;
+let isForceClosing = false;
 // Borde verde externo deshabilitado (no-op limpio; se mantiene la píldora inferior y banner superior)
 let floatingShareBarWindow = null;
 let floatingParticipantsWindow = null;
+let floatingChatWindow = null;
 let annotateOverlayWindow = null;
 let floatingShareState = {
   active: false,
@@ -15,7 +17,9 @@ let floatingShareState = {
   sourceName: '',
   participantsVisible: false,
   annotateOpen: false,
-  unreadChatCount: 0
+  chatOpen: false,
+  unreadChatCount: 0,
+  chatMessages: []
 };
 
 function getOwnElectronMediaSourceIds() {
@@ -311,6 +315,11 @@ function pushStateToFloatingBar() {
       floatingParticipantsWindow.webContents.send('floating-share-state-update', snapshot);
     } catch (e) {}
   }
+  if (floatingChatWindow && !floatingChatWindow.isDestroyed()) {
+    try {
+      floatingChatWindow.webContents.send('floating-share-state-update', snapshot);
+    } catch (e) {}
+  }
   if (annotateOverlayWindow && !annotateOverlayWindow.isDestroyed()) {
     try {
       annotateOverlayWindow.webContents.send('floating-share-state-update', snapshot);
@@ -479,6 +488,7 @@ function showFloatingShareBar() {
       btnCam.classList.toggle('muted', !st.videoEnabled);
 
       btnCams.classList.toggle('active', Boolean(st.participantsVisible));
+      btnChat.classList.toggle('active', Boolean(st.chatOpen));
 
       const unread = Math.max(0, Number(st.unreadChatCount) || 0);
       btnChat.classList.toggle('has-unread', unread > 0);
@@ -523,6 +533,183 @@ function showFloatingShareBar() {
     floatingShareBarWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(barHtml));
   } catch (err) {
     console.error('Error mostrando floatingShareBarWindow en Host:', err);
+  }
+}
+
+function hideFloatingChatWindow() {
+  if (floatingChatWindow && !floatingChatWindow.isDestroyed()) {
+    try { floatingChatWindow.destroy(); } catch (e) {}
+  }
+  floatingChatWindow = null;
+  floatingShareState.chatOpen = false;
+  pushStateToFloatingBar();
+}
+
+function toggleFloatingChatWindow() {
+  if (floatingChatWindow && !floatingChatWindow.isDestroyed()) {
+    hideFloatingChatWindow();
+    return;
+  }
+  try {
+    const workArea = screen.getPrimaryDisplay().workArea;
+    const w = 360;
+    const h = 440;
+    const x = Math.round(workArea.x + workArea.width - w - 18);
+    const y = Math.round(workArea.y + workArea.height - h - 78);
+
+    floatingChatWindow = new BrowserWindow({
+      x,
+      y,
+      width: w,
+      height: h,
+      frame: false,
+      transparent: true,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      resizable: false,
+      hasShadow: false,
+      show: false,
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false
+      }
+    });
+
+    floatingChatWindow.setAlwaysOnTop(true, 'pop-up-menu');
+    try { floatingChatWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch (e) {}
+
+    const chatHtml = `<!DOCTYPE html>
+<html><head><meta charset="utf-8"><style>
+  *{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;}
+  html,body{width:100%;height:100%;overflow:hidden;background:transparent;}
+  .shell{width:100%;height:100%;display:flex;flex-direction:column;background:rgba(15,23,42,0.96);border:1.5px solid rgba(99,102,241,0.55);border-radius:14px;color:#e2e8f0;overflow:hidden;box-shadow:0 14px 32px rgba(0,0,0,0.6);}
+  .hdr{display:flex;align-items:center;justify-content:space-between;padding:9px 12px;background:rgba(30,41,59,0.95);border-bottom:1px solid rgba(148,163,184,0.2);-webkit-app-region:drag;user-select:none;}
+  .hdr-title{font-size:12px;font-weight:800;color:#f8fafc;display:flex;align-items:center;gap:6px;}
+  .dot{width:8px;height:8px;border-radius:50%;background:#22c55e;box-shadow:0 0 6px #22c55e;}
+  .close-btn{-webkit-app-region:no-drag;border:none;background:rgba(255,255,255,0.08);color:#cbd5e1;width:24px;height:24px;border-radius:8px;cursor:pointer;font-size:12px;font-weight:700;display:flex;align-items:center;justify-content:center;}
+  .close-btn:hover{background:#ef4444;color:#fff;}
+  #msgs{flex:1;overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px;user-select:text;}
+  .empty{margin:auto;text-align:center;font-size:11px;color:#94a3b8;padding:12px;}
+  .msg{background:rgba(30,41,59,0.88);border:1px solid rgba(148,163,184,0.18);border-radius:10px;padding:7px 9px;display:flex;flex-direction:column;gap:3px;}
+  .msg-meta{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:10px;color:#94a3b8;}
+  .msg-sender{font-weight:800;color:#93c5fd;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .msg-text{font-size:12px;line-height:1.35;color:#f1f5f9;white-space:pre-wrap;word-break:break-word;}
+  .msg-att{font-size:10px;color:#a5b4fc;font-style:italic;}
+  .composer{display:flex;align-items:center;gap:6px;padding:8px 10px;background:rgba(15,23,42,0.98);border-top:1px solid rgba(148,163,184,0.2);-webkit-app-region:no-drag;}
+  #chatInput{flex:1;background:#1e293b;border:1px solid rgba(148,163,184,0.3);border-radius:9px;padding:7px 10px;color:#fff;font-size:12px;outline:none;}
+  #chatInput:focus{border-color:#6366f1;}
+  #btnSend{border:none;background:#4f46e5;color:#fff;font-size:11px;font-weight:800;padding:7px 12px;border-radius:9px;cursor:pointer;}
+  #btnSend:hover{background:#6366f1;}
+</style></head><body>
+<div class="shell">
+  <div class="hdr">
+    <span class="hdr-title"><span class="dot"></span>💬 Chat en vivo</span>
+    <button id="btnClose" class="close-btn" title="Cerrar ventana de chat">✕</button>
+  </div>
+  <div id="msgs"><div class="empty">Sin mensajes aún. Escribe para chatear sin salir de tu pantalla.</div></div>
+  <div class="composer">
+    <input id="chatInput" type="text" placeholder="Escribe un mensaje..." autocomplete="off">
+    <button id="btnSend" type="button">Enviar</button>
+  </div>
+</div>
+<script>
+  const msgsEl = document.getElementById('msgs');
+  const inputEl = document.getElementById('chatInput');
+  const btnSend = document.getElementById('btnSend');
+  const btnClose = document.getElementById('btnClose');
+  let lastSig = '';
+
+  function sendNow() {
+    const text = (inputEl.value || '').trim();
+    if (!text) return;
+    window.electronAPI?.sendFloatingBarAction?.({ type: 'floating-chat-send', text });
+    inputEl.value = '';
+    inputEl.focus();
+  }
+
+  btnSend.addEventListener('click', sendNow);
+  inputEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendNow();
+    }
+  });
+  btnClose.addEventListener('click', () => window.electronAPI?.sendFloatingBarAction?.('open-chat'));
+
+  function renderMessages(st) {
+    const list = (st && Array.isArray(st.chatMessages)) ? st.chatMessages : [];
+    const sig = list.map(m => (m.id || '') + ':' + (m.text || '')).join('|');
+    if (sig === lastSig) return;
+    lastSig = sig;
+    msgsEl.innerHTML = '';
+    if (list.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = 'Sin mensajes aún. Escribe para chatear sin salir de tu pantalla.';
+      msgsEl.appendChild(empty);
+      return;
+    }
+    for (const m of list) {
+      const box = document.createElement('div');
+      box.className = 'msg';
+      const meta = document.createElement('div');
+      meta.className = 'msg-meta';
+      const sender = document.createElement('span');
+      sender.className = 'msg-sender';
+      const targetSuffix = (m.target && m.target !== 'Everyone') ? (' → ' + m.target) : '';
+      sender.textContent = (m.sender || 'Participante') + targetSuffix;
+      const time = document.createElement('span');
+      time.textContent = m.time || '';
+      meta.appendChild(sender);
+      meta.appendChild(time);
+      box.appendChild(meta);
+      if (m.text) {
+        const txt = document.createElement('div');
+        txt.className = 'msg-text';
+        txt.textContent = m.text;
+        box.appendChild(txt);
+      }
+      if (m.hasAttachment) {
+        const att = document.createElement('div');
+        att.className = 'msg-att';
+        att.textContent = '📎 Archivo o imagen adjunta';
+        box.appendChild(att);
+      }
+      msgsEl.appendChild(box);
+    }
+    msgsEl.scrollTop = msgsEl.scrollHeight;
+  }
+
+  window.electronAPI?.onFloatingShareStateUpdate?.(renderMessages);
+</script>
+</body></html>`;
+
+    floatingChatWindow.once('ready-to-show', () => {
+      if (floatingChatWindow && !floatingChatWindow.isDestroyed()) {
+        floatingChatWindow.show();
+        floatingChatWindow.setAlwaysOnTop(true, 'pop-up-menu');
+        if (floatingShareBarWindow && !floatingShareBarWindow.isDestroyed()) {
+          floatingShareBarWindow.setAlwaysOnTop(true, 'screen-saver');
+          floatingShareBarWindow.moveTop();
+        }
+        floatingShareState.chatOpen = true;
+        floatingShareState.unreadChatCount = 0;
+        pushStateToFloatingBar();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('floating-bar-action', 'floating-chat-read');
+        }
+      }
+    });
+    floatingChatWindow.on('closed', () => {
+      floatingChatWindow = null;
+      floatingShareState.chatOpen = false;
+      pushStateToFloatingBar();
+    });
+    floatingChatWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(chatHtml));
+  } catch (err) {
+    console.error('Error mostrando floatingChatWindow en Host:', err);
   }
 }
 
@@ -1362,6 +1549,7 @@ function exitFloatingShareMode() {
   hideShareBorderWindow();
   hideFloatingShareBar();
   hideFloatingParticipantsOverlay();
+  hideFloatingChatWindow();
   closeAnnotateOverlay();
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
@@ -1442,7 +1630,8 @@ function createWindow() {
   });
 
   mainWindow.on('close', (e) => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (isForceClosing || !mainWindow || mainWindow.isDestroyed()) return;
+    e.preventDefault();
     const choice = dialog.showMessageBoxSync(mainWindow, {
       type: 'question',
       buttons: ['Cancelar', 'Cerrar aplicación'],
@@ -1452,8 +1641,14 @@ function createWindow() {
       message: '¿Cerrar ELT Live?',
       detail: 'Si tienes una clase o sala en curso, se desconectará para todos los participantes.'
     });
-    if (choice === 0) {
-      e.preventDefault();
+    if (choice === 1) {
+      isForceClosing = true;
+      hideShareBorderWindow();
+      hideFloatingShareBar();
+      hideFloatingParticipantsOverlay();
+      hideFloatingChatWindow();
+      closeAnnotateOverlay();
+      mainWindow.destroy();
     }
   });
 
@@ -1461,6 +1656,7 @@ function createWindow() {
     hideShareBorderWindow();
     hideFloatingShareBar();
     hideFloatingParticipantsOverlay();
+    hideFloatingChatWindow();
     closeAnnotateOverlay();
     mainWindow = null;
   });
@@ -1666,11 +1862,12 @@ function setupIPCHandlers() {
       return true;
     }
     if (action === 'open-chat') {
+      toggleFloatingChatWindow();
+      return true;
+    }
+    if (action && typeof action === 'object' && action.type === 'floating-chat-send') {
       if (mainWindow && !mainWindow.isDestroyed()) {
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.show();
-        mainWindow.focus();
-        mainWindow.webContents.send('floating-bar-action', 'open-chat');
+        mainWindow.webContents.send('floating-bar-action', action);
       }
       return true;
     }

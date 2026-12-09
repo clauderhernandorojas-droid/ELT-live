@@ -4280,8 +4280,9 @@
       if (!roomChannel) return;
       const key = String(studentId || studentName || 'default');
       const modes = [
+        { id: 'standard', label: 'Estándar DF3 (105%)', badge: '🎙️', cls: 'border-indigo-500/70 bg-indigo-950/70 text-indigo-300' },
         { id: 'boost_notch', label: 'Refuerzo vocal (+175%)', badge: '🎙️+175%', cls: 'border-emerald-500/70 bg-emerald-950/70 text-emerald-300' },
-        { id: 'raw_webrtc', label: 'Estándar limpio (RAW WebRTC + Opus 64k)', badge: '🎙️+', cls: 'border-slate-700 bg-slate-800/90 text-slate-300' }
+        { id: 'raw_webrtc', label: 'Directo limpio (RAW WebRTC + Opus 64k)', badge: '🎙️RAW', cls: 'border-slate-700 bg-slate-800/90 text-slate-300' }
       ];
       const nextIdx = ((window._studentAudioCycleState[key] ?? -1) + 1) % modes.length;
       window._studentAudioCycleState[key] = nextIdx;
@@ -12634,6 +12635,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       let ctx = null;
       let sourceNode = null;
       let gainNode = null;
+      let limiterNode = null;
       let analyserNode = null;
       let destination = null;
       let watchdogTimer = null;
@@ -12645,6 +12647,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
         try { if (sourceNode) sourceNode.disconnect(); } catch (e) {}
         try { if (gainNode) gainNode.disconnect(); } catch (e) {}
+        try { if (limiterNode) limiterNode.disconnect(); } catch (e) {}
         try { if (analyserNode) analyserNode.disconnect(); } catch (e) {}
         try { if (destination) destination.disconnect(); } catch (e) {}
         try { if (ctx && ctx.state !== 'closed') ctx.close(); } catch (e) {}
@@ -12672,11 +12675,18 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         sourceNode = ctx.createMediaStreamSource(new MediaStream([rawTrack]));
         gainNode = ctx.createGain();
         gainNode.gain.value = readSavedEltMicGain();
+        limiterNode = ctx.createDynamicsCompressor();
+        limiterNode.threshold.value = -14;
+        limiterNode.knee.value = 12;
+        limiterNode.ratio.value = 4;
+        limiterNode.attack.value = 0.003;
+        limiterNode.release.value = 0.15;
         analyserNode = ctx.createAnalyser();
         analyserNode.fftSize = 256;
         destination = ctx.createMediaStreamDestination();
         sourceNode.connect(gainNode);
-        gainNode.connect(analyserNode);
+        gainNode.connect(limiterNode);
+        limiterNode.connect(analyserNode);
         analyserNode.connect(destination);
 
         const rmsBuf = new Float32Array(analyserNode.fftSize);
@@ -12697,8 +12707,13 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           if (!Number.isFinite(n)) return;
           const clamped = Math.min(2.0, Math.max(0.0, n));
           try { localStorage.setItem('elt_pref_mic_gain', clamped.toFixed(2)); } catch (e) {}
-          if (!cleaned && gainNode && ctx && ctx.state === 'running') {
-            try { gainNode.gain.setTargetAtTime(clamped, ctx.currentTime, 0.02); } catch (e) { gainNode.gain.value = clamped; }
+          if (!cleaned && gainNode && ctx) {
+            if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+              ctx.resume().catch(() => {});
+            }
+            if (ctx.state !== 'closed') {
+              try { gainNode.gain.setTargetAtTime(clamped, ctx.currentTime, 0.02); } catch (e) { gainNode.gain.value = clamped; }
+            }
           }
         };
 
@@ -12752,6 +12767,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       let sourceNode = null;
       let workletNode = null;
       let gainNode = null;
+      let limiterNode = null;
       let analyserNode = null;
       let destination = null;
       let watchdogTimer = null;
@@ -12764,6 +12780,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         try { if (workletNode) { workletNode.port.postMessage({ type: 'destroy' }); workletNode.disconnect(); } } catch (e) {}
         try { if (sourceNode) sourceNode.disconnect(); } catch (e) {}
         try { if (gainNode) gainNode.disconnect(); } catch (e) {}
+        try { if (limiterNode) limiterNode.disconnect(); } catch (e) {}
         try { if (analyserNode) analyserNode.disconnect(); } catch (e) {}
         try { if (destination) destination.disconnect(); } catch (e) {}
         try { if (ctx && ctx.state !== 'closed') ctx.close(); } catch (e) {}
@@ -12827,12 +12844,19 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           sourceNode = ctx.createMediaStreamSource(new MediaStream([rawTrack]));
           gainNode = ctx.createGain();
           gainNode.gain.value = readSavedEltMicGain();
+          limiterNode = ctx.createDynamicsCompressor();
+          limiterNode.threshold.value = -14;
+          limiterNode.knee.value = 12;
+          limiterNode.ratio.value = 4;
+          limiterNode.attack.value = 0.003;
+          limiterNode.release.value = 0.15;
           analyserNode = ctx.createAnalyser();
           analyserNode.fftSize = 256;
           destination = ctx.createMediaStreamDestination();
           sourceNode.connect(workletNode);
           workletNode.connect(gainNode);
-          gainNode.connect(analyserNode);
+          gainNode.connect(limiterNode);
+          limiterNode.connect(analyserNode);
           analyserNode.connect(destination);
 
           const rmsBuf = new Float32Array(analyserNode.fftSize);
@@ -12853,8 +12877,13 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
             if (!Number.isFinite(n)) return;
             const clamped = Math.min(2.0, Math.max(0.0, n));
             try { localStorage.setItem('elt_pref_mic_gain', clamped.toFixed(2)); } catch (e) {}
-            if (!cleaned && gainNode && ctx && ctx.state === 'running') {
-              try { gainNode.gain.setTargetAtTime(clamped, ctx.currentTime, 0.02); } catch (e) { gainNode.gain.value = clamped; }
+            if (!cleaned && gainNode && ctx) {
+              if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+                ctx.resume().catch(() => {});
+              }
+              if (ctx.state !== 'closed') {
+                try { gainNode.gain.setTargetAtTime(clamped, ctx.currentTime, 0.02); } catch (e) { gainNode.gain.value = clamped; }
+              }
             }
           };
 

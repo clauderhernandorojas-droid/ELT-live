@@ -11318,14 +11318,13 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
     }
 
     function applyAudioOutputDevice(mediaEl, deviceId) {
-      if (!mediaEl || typeof mediaEl.setSinkId !== 'function') return;
+      if (!mediaEl || typeof mediaEl.setSinkId !== 'function') return Promise.resolve();
       const targetId = deviceId || localStorage.getItem('elt_pref_speaker_id') || '';
-      if (targetId) {
-        mediaEl.setSinkId(targetId).catch(err => {
-          if (err && err.name === 'AbortError') return;
-          console.warn('[AudioOutput] Error al aplicar setSinkId:', err);
-        });
-      }
+      if (!targetId || mediaEl.sinkId === targetId) return Promise.resolve();
+      return mediaEl.setSinkId(targetId).catch(err => {
+        if (err && err.name === 'AbortError') return;
+        console.warn('[AudioOutput] Error al aplicar setSinkId:', err);
+      });
     }
 
     function applyAudioOutputToAllElements(deviceId) {
@@ -14577,33 +14576,40 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       // Audio dedicado P2P en el Host para reproducción fluida aunque el video esté oculto
       if (currentVideoMode === 'p2p' && peerObj.stream && peerObj.stream.getAudioTracks().length > 0) {
         if (vidEl) vidEl.muted = true;
-        let p2pAudioEl = document.getElementById(`webrtc_audio_${peerId}`);
-        if (!p2pAudioEl) {
-          p2pAudioEl = document.createElement('audio');
-          p2pAudioEl.id = `webrtc_audio_${peerId}`;
-          p2pAudioEl.setAttribute('data-p2p-peer', peerId);
-          p2pAudioEl.autoplay = true;
-          p2pAudioEl.playsInline = true;
-          p2pAudioEl.setAttribute('playsinline', '');
-          p2pAudioEl.setAttribute('webkit-playsinline', '');
+        const liveAudioTracks = (peerObj.stream.getAudioTracks() || []).filter(t => t.readyState === 'live');
+        const activeAudioTrack = liveAudioTracks[0] || null;
+        if (activeAudioTrack) {
+          let p2pAudioEl = document.getElementById(`webrtc_audio_${peerId}`);
+          if (!p2pAudioEl) {
+            p2pAudioEl = document.createElement('audio');
+            p2pAudioEl.id = `webrtc_audio_${peerId}`;
+            p2pAudioEl.setAttribute('data-p2p-peer', peerId);
+            p2pAudioEl.autoplay = true;
+            p2pAudioEl.playsInline = true;
+            p2pAudioEl.setAttribute('playsinline', '');
+            p2pAudioEl.setAttribute('webkit-playsinline', '');
+            p2pAudioEl.muted = false;
+            p2pAudioEl.volume = 1.0;
+            document.body.appendChild(p2pAudioEl);
+          }
           p2pAudioEl.muted = false;
           p2pAudioEl.volume = 1.0;
-          document.body.appendChild(p2pAudioEl);
-        }
-        p2pAudioEl.muted = false;
-        p2pAudioEl.volume = 1.0;
-        if (p2pAudioEl.srcObject !== peerObj.stream) {
-          p2pAudioEl.srcObject = peerObj.stream;
-          console.log('[P2P Audio] Track remoto reproduciendo en Host:', { peerId, name: peerObj.name, audioTracks: peerObj.stream.getAudioTracks().length, sinkId: p2pAudioEl.sinkId || 'default' });
-        }
-        if (typeof applyAudioOutputDevice === 'function') {
-          applyAudioOutputDevice(p2pAudioEl);
-        }
-        const playPromise = p2pAudioEl.play();
-        if (playPromise && typeof playPromise.catch === 'function') {
-          playPromise.catch(err => {
-            if (err && err.name !== 'AbortError') {
-              console.warn('[P2P Host Audio] play() pendiente de interacción:', err.name || err);
+          if (p2pAudioEl.dataset.audioTrackId !== activeAudioTrack.id) {
+            p2pAudioEl.srcObject = new MediaStream(liveAudioTracks);
+            p2pAudioEl.dataset.audioTrackId = activeAudioTrack.id;
+            console.log('[P2P Audio] Track remoto reproduciendo en Host:', { peerId, name: peerObj.name, trackId: activeAudioTrack.id, audioTracks: liveAudioTracks.length, sinkId: p2pAudioEl.sinkId || 'default' });
+          }
+          const sinkPromise = typeof applyAudioOutputDevice === 'function'
+            ? Promise.resolve(applyAudioOutputDevice(p2pAudioEl))
+            : Promise.resolve();
+          sinkPromise.finally(() => {
+            const playPromise = p2pAudioEl.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+              playPromise.catch(err => {
+                if (err && err.name !== 'AbortError') {
+                  console.warn('[P2P Host Audio] play() pendiente de interacción:', err.name || err);
+                }
+              });
             }
           });
         }

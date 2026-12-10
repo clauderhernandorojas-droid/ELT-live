@@ -12025,6 +12025,21 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         navigator.mediaDevices.addEventListener('devicechange', () => {
           console.log('[MediaDevices] Cambio de hardware detectado (USB/Bluetooth). Actualizando listas...');
           refreshMediaDeviceLists();
+          try {
+            if (typeof webrtcAudioEnabled !== 'undefined' && webrtcAudioEnabled && typeof p2pLocalStream !== 'undefined' && p2pLocalStream) {
+              const curTrack = p2pLocalStream.getAudioTracks()[0] || null;
+              const rawRef = curTrack && curTrack._rawTrack ? curTrack._rawTrack : curTrack;
+              const isBroken = !curTrack || curTrack.readyState !== 'live' || curTrack.muted || (rawRef && (rawRef.readyState !== 'live' || rawRef.muted));
+              if (isBroken && typeof changeActiveMicrophone === 'function' && !window.__eltHostDeviceChangeRecovering) {
+                window.__eltHostDeviceChangeRecovering = true;
+                const targetMicId = (typeof localStorage !== 'undefined' && localStorage.getItem('elt_pref_mic_id')) || 'default';
+                console.warn('[MediaDevices] Pista de micrófono activa ended/muted tras devicechange; recuperando:', targetMicId);
+                Promise.resolve(changeActiveMicrophone(targetMicId)).finally(() => {
+                  setTimeout(() => { window.__eltHostDeviceChangeRecovering = false; }, 1200);
+                });
+              }
+            }
+          } catch (e) {}
         });
       }
 
@@ -12573,15 +12588,19 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
     function startSilentDefaultMicWatchdog(rawTrack, getRmsFn) {
       if (!rawTrack || typeof getRmsFn !== 'function') return null;
-      if (window.__eltDefaultMicAutoResolved) return null;
       const savedMicId = (typeof localStorage !== 'undefined' && localStorage.getItem('elt_pref_mic_id')) || '';
       const label = String(rawTrack.label || '');
       const isDefaultAlias = !savedMicId || savedMicId === 'default' || /^(default|predeterminado)\s*-\s*/i.test(label);
-      if (!isDefaultAlias) return null;
+      if (isDefaultAlias && window.__eltDefaultMicAutoResolved) return null;
+      if (!isDefaultAlias && window.__eltPhysicalMicRecovered) return null;
 
       let silentTicks = 0;
       const timerId = setInterval(async () => {
-        if (window.__eltDefaultMicAutoResolved || !rawTrack || rawTrack.readyState !== 'live') {
+        if (!rawTrack || rawTrack.readyState !== 'live') {
+          clearInterval(timerId);
+          return;
+        }
+        if ((isDefaultAlias && window.__eltDefaultMicAutoResolved) || (!isDefaultAlias && window.__eltPhysicalMicRecovered)) {
           clearInterval(timerId);
           return;
         }
@@ -12597,6 +12616,16 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         silentTicks++;
         if (silentTicks < 10) return; // ~2.5 s (10 x 250 ms)
         clearInterval(timerId);
+
+        if (!isDefaultAlias) {
+          window.__eltPhysicalMicRecovered = true;
+          const currentMicId = savedMicId || (typeof rawTrack.getSettings === 'function' ? rawTrack.getSettings()?.deviceId : '') || 'default';
+          console.warn('[MediaDevices] Micrófono físico silencioso (~2.5s); reenganchando captura limpia:', label || currentMicId);
+          if (typeof changeActiveMicrophone === 'function') {
+            changeActiveMicrophone(currentMicId);
+          }
+          return;
+        }
 
         try {
           if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') return;
@@ -12888,20 +12917,8 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
           watchdogTimer = startSilentDefaultMicWatchdog(rawTrack, computeRms);
 
-          // Regla estricta anti-doble-filtrado: desactivar noiseSuppression nativo mientras DF3 esté saludable
-          if (typeof rawTrack.applyConstraints === 'function') {
-            try {
-              await rawTrack.applyConstraints({
-                echoCancellation: true,
-                noiseSuppression: false,
-                autoGainControl: false,
-                channelCount: 1,
-                sampleRate: { ideal: 48000 }
-              });
-            } catch (cErr) {
-              try { await rawTrack.applyConstraints({ noiseSuppression: false }); } catch (cErr2) {}
-            }
-          }
+          // Las constraints de micrófono (echoCancellation: true, noiseSuppression: false, autoGainControl: false) ya se aplicaron en getUserMedia vía getEltMicAudioConstraints;
+          // evitar rawTrack.applyConstraints() en caliente tras conectar MediaStreamAudioSourceNode para no silenciar drivers WASAPI/USB.
 
           // Protección 3: Watchdog en tiempo real desde el AudioWorklet -> bypass transparente sin cortar llamada
           workletNode.port.onmessage = (evt) => {

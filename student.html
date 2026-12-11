@@ -12183,6 +12183,7 @@
         try { if (analyserNode) analyserNode.disconnect(); } catch (e) {}
         try { if (destination) destination.disconnect(); } catch (e) {}
         try { if (ctx && ctx.state !== 'closed') ctx.close(); } catch (e) {}
+        if (window.__eltStudentAudioCtx === ctx) window.__eltStudentAudioCtx = null;
         if (window.__eltActiveAudioMeterKey === pipelineKey) {
           window._eltGetVoiceLevel = function() { return 0; };
           window.__eltActiveAudioMeterKey = null;
@@ -12197,6 +12198,7 @@
 
       try {
         ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 0.02 });
+        window.__eltStudentAudioCtx = ctx;
         if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
           await ctx.resume().catch(() => {});
         }
@@ -12320,6 +12322,7 @@
         try { if (analyserNode) analyserNode.disconnect(); } catch (e) {}
         try { if (destination) destination.disconnect(); } catch (e) {}
         try { if (ctx && ctx.state !== 'closed') ctx.close(); } catch (e) {}
+        if (window.__eltStudentAudioCtx === ctx) window.__eltStudentAudioCtx = null;
         if (window.__eltActiveAudioMeterKey === pipelineKey) {
           window._eltGetVoiceLevel = function() { return 0; };
           window.__eltActiveAudioMeterKey = null;
@@ -12346,6 +12349,7 @@
 
           const AudioCtx = window.AudioContext || window.webkitAudioContext;
           ctx = new AudioCtx({ sampleRate: 48000, latencyHint: 0.02 });
+          window.__eltStudentAudioCtx = ctx;
           if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
             await ctx.resume().catch(() => {});
           }
@@ -13747,7 +13751,21 @@
       }
       updateLocalMediaUI();
       broadcastWebRTCMediaState(); try { syncElectronFloatingShareState(); } catch (e) {}
+      if (window.__eltStudentAudioCtx && window.__eltStudentAudioCtx.state === 'suspended' && typeof window.__eltStudentAudioCtx.resume === 'function') {
+        window.__eltStudentAudioCtx.resume().catch(() => {});
+      }
       unlockAllP2PRemoteAudio();
+    }
+
+    if (!window.__eltStudentAudioCtxResumeBound) {
+      window.__eltStudentAudioCtxResumeBound = true;
+      const resumeStudentAudioCtxOnGesture = () => {
+        if (window.__eltStudentAudioCtx && window.__eltStudentAudioCtx.state === 'suspended' && typeof window.__eltStudentAudioCtx.resume === 'function') {
+          window.__eltStudentAudioCtx.resume().catch(() => {});
+        }
+      };
+      document.addEventListener('pointerdown', resumeStudentAudioCtxOnGesture, { passive: true });
+      document.addEventListener('keydown', resumeStudentAudioCtxOnGesture, { passive: true });
     }
 
     let isTogglingCamera = false;

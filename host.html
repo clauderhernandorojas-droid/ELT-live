@@ -13939,6 +13939,10 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
     function closeAllP2PConnections() {
       Object.keys(webrtcPeers).forEach(pid => {
         const p = webrtcPeers[pid];
+        if (p && p.audioStatsTimer) {
+          clearInterval(p.audioStatsTimer);
+          p.audioStatsTimer = null;
+        }
         if (p && p.pc) {
           try {
             p.pc.onicecandidate = null;
@@ -14339,6 +14343,10 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           clearTimeout(webrtcPeers[peerId].disconnectTimer);
           webrtcPeers[peerId].disconnectTimer = null;
         }
+        if (webrtcPeers[peerId].audioStatsTimer) {
+          clearInterval(webrtcPeers[peerId].audioStatsTimer);
+          webrtcPeers[peerId].audioStatsTimer = null;
+        }
         if (webrtcPeers[peerId].pc) {
           try {
             webrtcPeers[peerId].pc.onicecandidate = null;
@@ -14509,6 +14517,10 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         if (muteEl) {
           muteEl.id = `webrtc_mute_${peerId}`;
         }
+        const statsEl = card.querySelector('[data-role="audio-stats"]');
+        if (statsEl) {
+          statsEl.id = `webrtc_audio_stats_${peerId}`;
+        }
       } else {
         card = document.createElement('div');
         card.id = `webrtc_card_${peerId}`;
@@ -14521,6 +14533,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
             <div class="w-8 h-8 rounded-full bg-emerald-600/30 border border-emerald-400/40 flex items-center justify-center text-xs font-bold text-emerald-200 mb-0.5">${initials}</div>
           </div>
           <span id="webrtc_name_${peerId}" data-role="name" class="absolute bottom-1 left-1.5 bg-black/65 backdrop-blur-xs text-white text-[10px] font-medium px-1.5 py-0.5 rounded leading-tight truncate max-w-[90%]">${resolvedName}</span>
+          <span id="webrtc_audio_stats_${peerId}" data-role="audio-stats" class="hidden absolute top-1 left-1.5 px-1.5 py-0.5 rounded text-[8.5px] font-mono font-bold leading-none bg-black/75 border border-white/15 text-slate-300 z-10 pointer-events-none" title="Telemetría RTP de audio entrante"></span>
           <span id="webrtc_mute_${peerId}" data-role="mute" class="absolute top-1 right-1.5 bg-rose-600/90 text-white text-[9px] w-4 h-4 rounded-full flex items-center justify-center">
             <i class="fa-solid fa-microphone-slash"></i>
           </span>
@@ -14632,7 +14645,67 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         }
       }
 
+      if (currentVideoMode === 'p2p' && peerObj.pc && !peerObj.audioStatsTimer) {
+        startPeerAudioStatsMonitor(peerId);
+      }
+
       syncHostScreenShareStage();
+    }
+
+    function startPeerAudioStatsMonitor(peerId) {
+      const peerObj = webrtcPeers[peerId];
+      if (!peerObj || !peerObj.pc) return;
+      if (peerObj.audioStatsTimer) clearInterval(peerObj.audioStatsTimer);
+
+      const sampleStats = async () => {
+        const curPeer = webrtcPeers[peerId];
+        if (!curPeer || !curPeer.pc || curPeer.pc.connectionState === 'closed') {
+          if (curPeer && curPeer.audioStatsTimer) {
+            clearInterval(curPeer.audioStatsTimer);
+            curPeer.audioStatsTimer = null;
+          }
+          return;
+        }
+        try {
+          const stats = await curPeer.pc.getStats();
+          let packets = 0;
+          let bytes = 0;
+          let audioLevel = 0;
+          let foundAudio = false;
+          stats.forEach(report => {
+            if (report && report.type === 'inbound-rtp' && (report.kind === 'audio' || report.mediaType === 'audio')) {
+              foundAudio = true;
+              packets = Number(report.packetsReceived) || 0;
+              bytes = Number(report.bytesReceived) || 0;
+              if (typeof report.audioLevel === 'number') {
+                audioLevel = Math.max(audioLevel, report.audioLevel);
+              }
+            }
+          });
+          if (!foundAudio) return;
+
+          const badge = document.getElementById(`webrtc_audio_stats_${peerId}`);
+          if (!badge) return;
+          const p2pAudioEl = document.getElementById(`webrtc_audio_${peerId}`);
+          const activeSink = (p2pAudioEl && p2pAudioEl.sinkId) ? p2pAudioEl.sinkId : 'default';
+          const levelPct = Math.min(100, Math.round(audioLevel * 100));
+
+          badge.classList.remove('hidden');
+          badge.textContent = `RTP:${packets} ${levelPct}%`;
+          badge.title = `Audio entrante — Paquetes: ${packets}, Bytes: ${bytes}, Nivel: ${levelPct}%, Salida (sinkId): ${activeSink}`;
+
+          if (packets === 0) {
+            badge.className = 'absolute top-1 left-1.5 px-1.5 py-0.5 rounded text-[8.5px] font-mono font-bold leading-none bg-rose-950/90 border border-rose-400/70 text-rose-300 z-10 pointer-events-none';
+          } else if (audioLevel > 0.005) {
+            badge.className = 'absolute top-1 left-1.5 px-1.5 py-0.5 rounded text-[8.5px] font-mono font-bold leading-none bg-emerald-950/90 border border-emerald-400/70 text-emerald-300 z-10 pointer-events-none';
+          } else {
+            badge.className = 'absolute top-1 left-1.5 px-1.5 py-0.5 rounded text-[8.5px] font-mono font-bold leading-none bg-amber-950/90 border border-amber-400/70 text-amber-300 z-10 pointer-events-none';
+          }
+        } catch (e) {}
+      };
+
+      sampleStats();
+      peerObj.audioStatsTimer = setInterval(sampleStats, 1500);
     }
 
     function unlockAllP2PRemoteAudioHost() {

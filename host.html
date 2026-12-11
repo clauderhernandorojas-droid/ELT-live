@@ -10724,6 +10724,66 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       iceCandidatePoolSize: 10
     };
 
+    let resolvedWebRtcIceConfig = WEBRTC_ICE_SERVERS;
+    let __eltIceResolvePromise = null;
+
+    async function resolveWebRtcIceServers(forceRefresh = false) {
+      if (!forceRefresh && __eltIceResolvePromise) return __eltIceResolvePromise;
+      __eltIceResolvePromise = (async () => {
+        try {
+          const rawCustom = typeof localStorage !== 'undefined' ? localStorage.getItem('elt_custom_turn_json') : null;
+          if (rawCustom) {
+            const parsed = JSON.parse(rawCustom);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              resolvedWebRtcIceConfig = {
+                ...WEBRTC_ICE_SERVERS,
+                iceServers: [...WEBRTC_ICE_SERVERS.iceServers, ...parsed]
+              };
+              console.log('[P2P ICE] Usando credenciales TURN personalizadas desde localStorage (' + parsed.length + ').');
+              return resolvedWebRtcIceConfig;
+            }
+          }
+        } catch (e) {
+          console.warn('[P2P ICE] elt_custom_turn_json inválido, ignorando:', e);
+        }
+
+        if (typeof SUPABASE_URL === 'string' && SUPABASE_URL && typeof SUPABASE_ANON_KEY === 'string' && SUPABASE_ANON_KEY) {
+          const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const timer = setTimeout(() => { try { ctrl && ctrl.abort(); } catch (e) {} }, 2500);
+          try {
+            const url = `${SUPABASE_URL.replace(/\/+$/, '')}/functions/v1/turn-credentials`;
+            const resp = await fetch(url, {
+              method: 'GET',
+              headers: {
+                Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+                apikey: SUPABASE_ANON_KEY
+              },
+              signal: ctrl ? ctrl.signal : undefined
+            });
+            clearTimeout(timer);
+            if (resp.ok) {
+              const data = await resp.json();
+              if (data && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+                resolvedWebRtcIceConfig = {
+                  ...WEBRTC_ICE_SERVERS,
+                  iceServers: [...WEBRTC_ICE_SERVERS.iceServers, ...data.iceServers]
+                };
+                console.log('[P2P ICE] Credenciales TURN dinámicas cargadas (' + data.iceServers.length + ').');
+                return resolvedWebRtcIceConfig;
+              }
+            }
+          } catch (e) {
+            clearTimeout(timer);
+          }
+        }
+        resolvedWebRtcIceConfig = WEBRTC_ICE_SERVERS;
+        return resolvedWebRtcIceConfig;
+      })();
+      return __eltIceResolvePromise;
+    }
+    window.resolveWebRtcIceServers = resolveWebRtcIceServers;
+    resolveWebRtcIceServers().catch(() => {});
+
     // Estados de Conexión y Participantes
     let livekitRoom = null;
     let livekitUrl = null;
@@ -10739,6 +10799,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
     let webrtcAudioEnabled = false;
     let webrtcVideoEnabled = false;
     const webrtcPeers = {}; // peerId -> { pc, name, role, stream, isSharingScreen, audioEnabled, videoEnabled, videoSender, audioSender }
+    const earlyIceCandidates = {}; // peerId -> RTCIceCandidateInit[] recibidos antes de crear peerObj
 
     const webrtcLocalVideoEl = document.getElementById('webrtcLocalVideo');
     const webrtcLocalPlaceholder = document.getElementById('webrtcLocalPlaceholder');
@@ -13312,8 +13373,11 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         try { webrtcPeers[remotePeerId].pc.close(); } catch (e) {}
       }
 
-      const pc = new RTCPeerConnection(WEBRTC_ICE_SERVERS);
+      const pc = new RTCPeerConnection(resolvedWebRtcIceConfig || WEBRTC_ICE_SERVERS);
       const remoteStream = new MediaStream();
+
+      const bufferedEarlyIce = Array.isArray(earlyIceCandidates[remotePeerId]) ? earlyIceCandidates[remotePeerId].slice() : [];
+      if (earlyIceCandidates[remotePeerId]) delete earlyIceCandidates[remotePeerId];
 
       webrtcPeers[remotePeerId] = {
         pc,
@@ -13325,6 +13389,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         videoSender: null,
         audioSender: null,
         isNegotiating: false,
+        pendingIce: bufferedEarlyIce,
         lastIceRestartTime: 0,
         disconnectTimer: null
       };
@@ -14657,6 +14722,11 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       if (!peerObj || !peerObj.pc) return;
       if (peerObj.audioStatsTimer) clearInterval(peerObj.audioStatsTimer);
 
+      const monitorStartedAt = performance.now();
+      let lastState = '';
+      let loggedFirstPacket = false;
+      let loggedFirstVoice = false;
+
       const sampleStats = async () => {
         const curPeer = webrtcPeers[peerId];
         if (!curPeer || !curPeer.pc || curPeer.pc.connectionState === 'closed') {
@@ -14684,19 +14754,37 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           });
           if (!foundAudio) return;
 
-          const badge = document.getElementById(`webrtc_audio_stats_${peerId}`);
-          if (!badge) return;
           const p2pAudioEl = document.getElementById(`webrtc_audio_${peerId}`);
           const activeSink = (p2pAudioEl && p2pAudioEl.sinkId) ? p2pAudioEl.sinkId : 'default';
           const levelPct = Math.min(100, Math.round(audioLevel * 100));
+          const elapsedSec = ((performance.now() - monitorStartedAt) / 1000).toFixed(2) + 's';
+          const iceState = curPeer.pc.iceConnectionState || 'unknown';
+          const currentState = packets === 0 ? 'red' : (audioLevel > 0.005 ? 'green' : 'amber');
+
+          if (!loggedFirstPacket && packets > 0) {
+            loggedFirstPacket = true;
+            console.log(`[P2P Audio Stats] (${elapsedSec}) Primer paquete RTP recibido de ${curPeer.name || peerId}:`, { peerId, iceConnectionState: iceState, packetsReceived: packets, bytesReceived: bytes });
+          }
+          if (!loggedFirstVoice && audioLevel > 0.005) {
+            loggedFirstVoice = true;
+            console.log(`[P2P Audio Stats] (${elapsedSec}) Primera energía vocal real de ${curPeer.name || peerId}:`, { peerId, audioLevelPct: levelPct + '%', sinkId: activeSink, iceConnectionState: iceState, packetsReceived: packets });
+          }
+          if (currentState !== lastState) {
+            const transition = lastState ? `${lastState} -> ${currentState}` : `init -> ${currentState}`;
+            console.log(`[P2P Audio Stats] (${elapsedSec}) Transición ${transition} (${curPeer.name || peerId}):`, { peerId, iceConnectionState: iceState, packetsReceived: packets, audioLevelPct: levelPct + '%', sinkId: activeSink });
+            lastState = currentState;
+          }
+
+          const badge = document.getElementById(`webrtc_audio_stats_${peerId}`);
+          if (!badge) return;
 
           badge.classList.remove('hidden');
           badge.textContent = `RTP:${packets} ${levelPct}%`;
           badge.title = `Audio entrante — Paquetes: ${packets}, Bytes: ${bytes}, Nivel: ${levelPct}%, Salida (sinkId): ${activeSink}`;
 
-          if (packets === 0) {
+          if (currentState === 'red') {
             badge.className = 'absolute top-1 left-1.5 px-1.5 py-0.5 rounded text-[8.5px] font-mono font-bold leading-none bg-rose-950/90 border border-rose-400/70 text-rose-300 z-10 pointer-events-none';
-          } else if (audioLevel > 0.005) {
+          } else if (currentState === 'green') {
             badge.className = 'absolute top-1 left-1.5 px-1.5 py-0.5 rounded text-[8.5px] font-mono font-bold leading-none bg-emerald-950/90 border border-emerald-400/70 text-emerald-300 z-10 pointer-events-none';
           } else {
             badge.className = 'absolute top-1 left-1.5 px-1.5 py-0.5 rounded text-[8.5px] font-mono font-bold leading-none bg-amber-950/90 border border-amber-400/70 text-amber-300 z-10 pointer-events-none';
@@ -14945,8 +15033,15 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         if (!fromId || !isForMe || fromId === webrtcMyPeerId) return;
 
         try {
+          if (!payload.candidate) return;
           const peerObj = webrtcPeers[fromId];
-          if (!peerObj || !peerObj.pc || !payload.candidate) return;
+          if (!peerObj || !peerObj.pc) {
+            if (!earlyIceCandidates[fromId]) earlyIceCandidates[fromId] = [];
+            if (earlyIceCandidates[fromId].length < 30) {
+              earlyIceCandidates[fromId].push(payload.candidate);
+            }
+            return;
+          }
           if (peerObj.pc.remoteDescription && peerObj.pc.remoteDescription.type) {
             await peerObj.pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
           } else {

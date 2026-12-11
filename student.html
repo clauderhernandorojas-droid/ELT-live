@@ -10078,6 +10078,66 @@
       iceCandidatePoolSize: 10
     };
 
+    let resolvedWebRtcIceConfig = WEBRTC_ICE_SERVERS;
+    let __eltIceResolvePromise = null;
+
+    async function resolveWebRtcIceServers(forceRefresh = false) {
+      if (!forceRefresh && __eltIceResolvePromise) return __eltIceResolvePromise;
+      __eltIceResolvePromise = (async () => {
+        try {
+          const rawCustom = typeof localStorage !== 'undefined' ? localStorage.getItem('elt_custom_turn_json') : null;
+          if (rawCustom) {
+            const parsed = JSON.parse(rawCustom);
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              resolvedWebRtcIceConfig = {
+                ...WEBRTC_ICE_SERVERS,
+                iceServers: [...WEBRTC_ICE_SERVERS.iceServers, ...parsed]
+              };
+              console.log('[P2P ICE] Usando credenciales TURN personalizadas desde localStorage (' + parsed.length + ').');
+              return resolvedWebRtcIceConfig;
+            }
+          }
+        } catch (e) {
+          console.warn('[P2P ICE] elt_custom_turn_json inválido, ignorando:', e);
+        }
+
+        if (typeof SUPABASE_URL === 'string' && SUPABASE_URL && typeof SUPABASE_ANON_KEY === 'string' && SUPABASE_ANON_KEY) {
+          const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const timer = setTimeout(() => { try { ctrl && ctrl.abort(); } catch (e) {} }, 2500);
+          try {
+            const url = `${SUPABASE_URL.replace(/\/+$/, '')}/functions/v1/turn-credentials`;
+            const resp = await fetch(url, {
+              method: 'GET',
+              headers: {
+                Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+                apikey: SUPABASE_ANON_KEY
+              },
+              signal: ctrl ? ctrl.signal : undefined
+            });
+            clearTimeout(timer);
+            if (resp.ok) {
+              const data = await resp.json();
+              if (data && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+                resolvedWebRtcIceConfig = {
+                  ...WEBRTC_ICE_SERVERS,
+                  iceServers: [...WEBRTC_ICE_SERVERS.iceServers, ...data.iceServers]
+                };
+                console.log('[P2P ICE] Credenciales TURN dinámicas cargadas (' + data.iceServers.length + ').');
+                return resolvedWebRtcIceConfig;
+              }
+            }
+          } catch (e) {
+            clearTimeout(timer);
+          }
+        }
+        resolvedWebRtcIceConfig = WEBRTC_ICE_SERVERS;
+        return resolvedWebRtcIceConfig;
+      })();
+      return __eltIceResolvePromise;
+    }
+    window.resolveWebRtcIceServers = resolveWebRtcIceServers;
+    resolveWebRtcIceServers().catch(() => {});
+
     // Estados de Conexión LiveKit Cloud SFU y P2P Nativo
     let livekitRoom = null;
     let livekitUrl = null;
@@ -10094,6 +10154,7 @@
     let webrtcAudioEnabled = false;
     let webrtcVideoEnabled = false;
     const webrtcPeers = {}; // peerId -> { pc, name, role, stream, cardEl, videoEl, placeholderEl, nameTagEl, micIconEl, isSharingScreen, audioEnabled, videoEnabled, videoSender, audioSender, isNegotiating }
+    const earlyIceCandidates = {}; // peerId -> RTCIceCandidateInit[] recibidos antes de crear peerObj
 
     function getMyDisplayNameForWebRTC() {
       return myName || 'Alumno';
@@ -12283,6 +12344,77 @@
       }
     }
 
+    async function attachPassthroughVuMeterOnly(rawStream, pipelineKey = 'p2p') {
+      if (!rawStream || typeof rawStream.getAudioTracks !== 'function') return rawStream;
+      const rawTrack = rawStream.getAudioTracks()[0];
+      if (!rawTrack || rawTrack.readyState !== 'live') return rawStream;
+
+      cleanupDeepFilter3Pipeline(pipelineKey, { stopRaw: false });
+      let ctx = null;
+      let sourceNode = null;
+      let analyserNode = null;
+      let cleaned = false;
+
+      const teardown = (stopRaw) => {
+        if (cleaned) return;
+        cleaned = true;
+        try { if (sourceNode) sourceNode.disconnect(); } catch (e) {}
+        try { if (analyserNode) analyserNode.disconnect(); } catch (e) {}
+        try { if (ctx && ctx.state !== 'closed') ctx.close(); } catch (e) {}
+        if (window.__eltStudentAudioCtx === ctx) window.__eltStudentAudioCtx = null;
+        if (window.__eltActiveAudioMeterKey === pipelineKey) {
+          window._eltGetVoiceLevel = function() { return 0; };
+          window.__eltActiveAudioMeterKey = null;
+        }
+        if (stopRaw) {
+          try { if (rawTrack && rawTrack.readyState === 'live') rawTrack.stop(); } catch (e) {}
+        }
+        if (window.__eltDf3Pipelines[pipelineKey] && window.__eltDf3Pipelines[pipelineKey].rawTrack === rawTrack) {
+          delete window.__eltDf3Pipelines[pipelineKey];
+        }
+      };
+
+      try {
+        const AudioCtx = typeof window !== 'undefined' ? (window.AudioContext || window.webkitAudioContext) : null;
+        if (AudioCtx) {
+          ctx = new AudioCtx();
+          window.__eltStudentAudioCtx = ctx;
+          if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+            ctx.resume().catch(() => {});
+          }
+          sourceNode = ctx.createMediaStreamSource(new MediaStream([rawTrack]));
+          analyserNode = ctx.createAnalyser();
+          analyserNode.fftSize = 256;
+          sourceNode.connect(analyserNode);
+
+          const rmsBuf = new Float32Array(analyserNode.fftSize);
+          const computeRms = () => {
+            if (cleaned || !analyserNode || !ctx || ctx.state !== 'running' || rawTrack.readyState !== 'live' || !rawTrack.enabled || (typeof webrtcAudioEnabled !== 'undefined' && !webrtcAudioEnabled)) {
+              return 0;
+            }
+            analyserNode.getFloatTimeDomainData(rmsBuf);
+            let sumSq = 0;
+            for (let i = 0; i < rmsBuf.length; i++) sumSq += rmsBuf[i] * rmsBuf[i];
+            return Math.sqrt(sumSq / rmsBuf.length);
+          };
+
+          window.__eltActiveAudioMeterKey = pipelineKey;
+          window._eltGetVoiceLevel = () => Math.min(1, Math.max(0, computeRms() * 6.5));
+          rawTrack.addEventListener('ended', () => teardown(false), { once: true });
+          window.__eltDf3Pipelines[pipelineKey] = {
+            rawTrack,
+            processedTrack: rawTrack,
+            cleanup: (stopRaw = true) => teardown(stopRaw !== false)
+          };
+        }
+      } catch (e) {
+        teardown(false);
+      }
+
+      console.log('[ELT Live Audio] Passthrough directo activo (rawStream intacto sin MediaStreamAudioDestinationNode).');
+      return rawStream;
+    }
+
     async function createDeepFilter3Stream(rawStream, pipelineKey = 'p2p') {
       if (!rawStream || typeof rawStream.getAudioTracks !== 'function') return rawStream;
       const audioTracks = rawStream.getAudioTracks();
@@ -12293,7 +12425,7 @@
       // Protección 1: Chequeo previo de hardware y soporte (0 ms)
       if (!shouldUseDeepFilter3()) {
         await restoreNativeNoiseSuppression(rawTrack);
-        return await attachNativeGainAndVuMeterFallback(rawStream, pipelineKey);
+        return await attachPassthroughVuMeterOnly(rawStream, pipelineKey);
       }
 
       cleanupDeepFilter3Pipeline(pipelineKey);
@@ -12309,12 +12441,14 @@
       let analyserNode = null;
       let destination = null;
       let watchdogTimer = null;
+      let silenceFallbackTimer = null;
       let cleaned = false;
 
       const teardownLocal = (stopRaw) => {
         if (cleaned) return;
         cleaned = true;
         if (watchdogTimer) { clearInterval(watchdogTimer); watchdogTimer = null; }
+        if (silenceFallbackTimer) { clearInterval(silenceFallbackTimer); silenceFallbackTimer = null; }
         try { if (workletNode) { workletNode.port.postMessage({ type: 'destroy' }); workletNode.disconnect(); } } catch (e) {}
         try { if (sourceNode) sourceNode.disconnect(); } catch (e) {}
         try { if (gainNode) gainNode.disconnect(); } catch (e) {}
@@ -12475,6 +12609,58 @@
           const outStream = new MediaStream();
           rawStream.getVideoTracks().forEach(vt => outStream.addTrack(vt));
           outStream.addTrack(processedTrack);
+
+          // Protección 4: Watchdog de silencio continuo en salida DF3 (2500 ms) -> passthrough directo automático
+          let df3SilentTicks = 0;
+          let df3MaxPeak = 0;
+          silenceFallbackTimer = setInterval(async () => {
+            if (cleaned || !analyserNode || rawTrack.readyState !== 'live') {
+              if (silenceFallbackTimer) { clearInterval(silenceFallbackTimer); silenceFallbackTimer = null; }
+              return;
+            }
+            if (typeof webrtcAudioEnabled !== 'undefined' && !webrtcAudioEnabled) {
+              df3SilentTicks = 0;
+              return;
+            }
+            analyserNode.getFloatTimeDomainData(rmsBuf);
+            for (let i = 0; i < rmsBuf.length; i++) {
+              const absV = Math.abs(rmsBuf[i]);
+              if (absV > df3MaxPeak) df3MaxPeak = absV;
+            }
+            if (df3MaxPeak >= 0.0005) {
+              if (silenceFallbackTimer) { clearInterval(silenceFallbackTimer); silenceFallbackTimer = null; }
+              return;
+            }
+            df3SilentTicks++;
+            if (df3SilentTicks < 10) return; // 10 x 250 ms = 2500 ms
+            if (silenceFallbackTimer) { clearInterval(silenceFallbackTimer); silenceFallbackTimer = null; }
+
+            console.warn('[ELT DF3] Salida silenciosa durante 2500 ms (maxPeak=' + df3MaxPeak.toFixed(6) + '); cambiando automáticamente a passthrough directo sin AudioWorklet.');
+            try { sessionStorage.setItem('elt_df3_disabled', '1'); } catch (e) {}
+            teardownLocal(false);
+            try { origStop(); } catch (e) {}
+            try { await restoreNativeNoiseSuppression(rawTrack); } catch (e) {}
+            try { await attachPassthroughVuMeterOnly(new MediaStream([rawTrack]), pipelineKey); } catch (e) {}
+
+            if (pipelineKey === 'p2p') {
+              rawTrack.enabled = typeof webrtcAudioEnabled !== 'undefined' ? Boolean(webrtcAudioEnabled) : true;
+              if (typeof p2pLocalStream !== 'undefined' && p2pLocalStream) {
+                p2pLocalStream.getAudioTracks().forEach(t => {
+                  if (t !== rawTrack) {
+                    try { p2pLocalStream.removeTrack(t); } catch (e) {}
+                  }
+                });
+                if (!p2pLocalStream.getAudioTracks().includes(rawTrack)) {
+                  p2pLocalStream.addTrack(rawTrack);
+                }
+              }
+              if (typeof originalMicTrack !== 'undefined') originalMicTrack = rawTrack;
+              if (typeof syncP2PTracksToAllPeers === 'function') {
+                try { await syncP2PTracksToAllPeers(); } catch (e) {}
+              }
+            }
+          }, 250);
+
           console.log('[ELT DF3] DeepFilterNet3 WASM activo (noiseSuppression nativo desactivado, sin doble filtrado).');
           return outStream;
         })();
@@ -12494,9 +12680,9 @@
         if (timeoutId) clearTimeout(timeoutId);
         teardownLocal(false);
         try { sessionStorage.setItem('elt_df3_disabled', '1'); } catch (e) {}
-        console.warn('[ELT DF3] Fallback automático a audio nativo:', err && err.message ? err.message : err);
+        console.warn('[ELT DF3] Fallback automático a passthrough directo:', err && err.message ? err.message : err);
         await restoreNativeNoiseSuppression(rawTrack);
-        return await attachNativeGainAndVuMeterFallback(rawStream, pipelineKey);
+        return await attachPassthroughVuMeterOnly(rawStream, pipelineKey);
       }
     }
 
@@ -13138,13 +13324,17 @@
         try { webrtcPeers[remotePeerId].pc.close(); } catch (e) {}
       }
 
-      const pc = new RTCPeerConnection(WEBRTC_ICE_SERVERS);
+      const pc = new RTCPeerConnection(resolvedWebRtcIceConfig || WEBRTC_ICE_SERVERS);
       const remoteStream = new MediaStream();
+
+      const bufferedEarlyIce = Array.isArray(earlyIceCandidates[remotePeerId]) ? earlyIceCandidates[remotePeerId].slice() : [];
+      if (earlyIceCandidates[remotePeerId]) delete earlyIceCandidates[remotePeerId];
 
       const role = remoteRole || ((remoteName && remoteName.includes('Profesor')) || String(remotePeerId).startsWith('host_') ? 'host' : 'student');
       ensureRemoteVideoCard(remotePeerId, remoteName, role);
 
       if (!webrtcPeers[remotePeerId]) webrtcPeers[remotePeerId] = {};
+      const existingPendingIce = Array.isArray(webrtcPeers[remotePeerId].pendingIce) ? webrtcPeers[remotePeerId].pendingIce : [];
       Object.assign(webrtcPeers[remotePeerId], {
         pc,
         stream: remoteStream,
@@ -13156,6 +13346,7 @@
         videoSender: null,
         audioSender: null,
         isNegotiating: false,
+        pendingIce: existingPendingIce.concat(bufferedEarlyIce),
         lastIceRestartTime: webrtcPeers[remotePeerId].lastIceRestartTime || 0,
         disconnectTimer: null
       });
@@ -14720,8 +14911,15 @@
         if (!fromId || !isForMe || fromId === webrtcPeerId) return;
 
         try {
+          if (!payload.candidate) return;
           const peerObj = webrtcPeers[fromId];
-          if (!peerObj || !peerObj.pc || !payload.candidate) return;
+          if (!peerObj || !peerObj.pc) {
+            if (!earlyIceCandidates[fromId]) earlyIceCandidates[fromId] = [];
+            if (earlyIceCandidates[fromId].length < 30) {
+              earlyIceCandidates[fromId].push(payload.candidate);
+            }
+            return;
+          }
           if (peerObj.pc.remoteDescription && peerObj.pc.remoteDescription.type) {
             await peerObj.pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
           } else {

@@ -13365,12 +13365,17 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
     function getOrCreateP2PPeerConnection(remotePeerId, remoteName) {
       if (webrtcPeers[remotePeerId] && webrtcPeers[remotePeerId].pc) {
         const st = webrtcPeers[remotePeerId].pc.connectionState;
-        if (st !== 'closed' && st !== 'failed') {
+        const iceSt = webrtcPeers[remotePeerId].pc.iceConnectionState;
+        if (st !== 'closed' && st !== 'failed' && st !== 'disconnected' && iceSt !== 'closed' && iceSt !== 'failed' && iceSt !== 'disconnected') {
           if (remoteName) webrtcPeers[remotePeerId].name = remoteName;
           ensureRemotePeerCard(remotePeerId, webrtcPeers[remotePeerId].name);
           return webrtcPeers[remotePeerId].pc;
         }
-        try { webrtcPeers[remotePeerId].pc.close(); } catch (e) {}
+        try {
+          webrtcPeers[remotePeerId].pc.onicecandidate = null;
+          webrtcPeers[remotePeerId].pc.ontrack = null;
+          webrtcPeers[remotePeerId].pc.close();
+        } catch (e) {}
       }
 
       const pc = new RTCPeerConnection(resolvedWebRtcIceConfig || WEBRTC_ICE_SERVERS);
@@ -14689,7 +14694,11 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           }
           p2pAudioEl.muted = false;
           p2pAudioEl.volume = 1.0;
-          if (p2pAudioEl.dataset.audioTrackId !== activeAudioTrack.id) {
+          const currentSrcAudioTracks = (p2pAudioEl.srcObject && typeof p2pAudioEl.srcObject.getAudioTracks === 'function')
+            ? p2pAudioEl.srcObject.getAudioTracks()
+            : [];
+          const hasLiveSrcAudio = currentSrcAudioTracks.some(t => t.readyState === 'live' && t.id === activeAudioTrack.id);
+          if (p2pAudioEl.dataset.audioTrackId !== activeAudioTrack.id || !hasLiveSrcAudio) {
             p2pAudioEl.srcObject = new MediaStream(liveAudioTracks);
             p2pAudioEl.dataset.audioTrackId = activeAudioTrack.id;
             console.log('[P2P Audio] Track remoto reproduciendo en Host:', { peerId, name: peerObj.name, trackId: activeAudioTrack.id, audioTracks: liveAudioTracks.length, sinkId: p2pAudioEl.sinkId || 'default' });
@@ -14834,6 +14843,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         }
 
         if (currentVideoMode === 'p2p') {
+          const hadExistingPc = Boolean(webrtcPeers[remoteId] && webrtcPeers[remoteId].pc);
           const pc = getOrCreateP2PPeerConnection(remoteId, remoteName);
           webrtcPeers[remoteId].audioEnabled = Boolean(payload.audioEnabled ?? payload.audio);
           webrtcPeers[remoteId].videoEnabled = Boolean(payload.videoEnabled ?? payload.video);
@@ -14859,7 +14869,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           });
 
           broadcastWebRTCMediaState(); try { syncElectronFloatingShareState(); } catch (e) {}
-          await createAndSendP2POffer(remoteId, remoteName);
+          await createAndSendP2POffer(remoteId, remoteName, hadExistingPc ? { iceRestart: true } : undefined);
         } else {
           ensureRemotePeerCard(remoteId, remoteName);
         }
@@ -14882,8 +14892,14 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           webrtcPeers[fromId].videoEnabled = Boolean(payload.videoEnabled ?? payload.video);
           webrtcPeers[fromId].isSharingScreen = Boolean(payload.isSharingScreen);
           updateRemotePeerCardMedia(fromId);
-          if (pc && !pc.currentRemoteDescription && pc.signalingState === 'stable') {
-            await createAndSendP2POffer(fromId, remoteName);
+          const needsIceRestart = Boolean(
+            pc && pc.currentRemoteDescription && (
+              pc.connectionState === 'disconnected' || pc.connectionState === 'failed' ||
+              pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed'
+            )
+          );
+          if (pc && (!pc.currentRemoteDescription || needsIceRestart) && pc.signalingState === 'stable') {
+            await createAndSendP2POffer(fromId, remoteName, needsIceRestart ? { iceRestart: true } : undefined);
           }
         }
       });

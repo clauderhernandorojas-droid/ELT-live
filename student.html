@@ -15062,7 +15062,10 @@
       }
     });
 
-    window.addEventListener('pagehide', () => {
+    window.addEventListener('pagehide', (e) => {
+      // En móviles (Android/iOS), pagehide con e.persisted === true ocurre al congelar en segundo plano/bfcache;
+      // no destruir el micrófono ni enviar WEBRTC_LEAVE en suspensión temporal.
+      if (e && e.persisted) return;
       try {
         if (myChannel) {
           myChannel.send({
@@ -15079,16 +15082,25 @@
           });
           myChannel.untrack();
         }
-      } catch (e) {}
+      } catch (err) {}
 
       if (livekitRoom) {
-        try { livekitRoom.disconnect(); } catch (e) {}
+        try { livekitRoom.disconnect(); } catch (err) {}
       }
       if (typeof closeAllP2PConnections === 'function') {
         closeAllP2PConnections();
       }
       if (p2pLocalStream) {
-        try { p2pLocalStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+        try { p2pLocalStream.getTracks().forEach(t => t.stop()); } catch (err) {}
+        p2pLocalStream = null;
+        originalMicTrack = null;
+        originalCamTrack = null;
+      }
+    });
+
+    window.addEventListener('pageshow', (e) => {
+      if (e && e.persisted && typeof verifyAndRestoreStudentConnection === 'function') {
+        verifyAndRestoreStudentConnection();
       }
     });
 
@@ -16281,6 +16293,14 @@ window.setVideoStripMinimized = function(minimized) {
           payload: { studentName: myName, peerId: webrtcPeerId }
         });
 
+        // Reanudar AudioContext suspendido y desbloquear reproducción <audio> en móviles (Android Chrome)
+        if (window.__eltStudentAudioCtx && window.__eltStudentAudioCtx.state === 'suspended' && typeof window.__eltStudentAudioCtx.resume === 'function') {
+          window.__eltStudentAudioCtx.resume().catch(() => {});
+        }
+        if (typeof unlockAllP2PRemoteAudio === 'function') {
+          try { unlockAllP2PRemoteAudio(); } catch (e) {}
+        }
+
         // Verificar y recuperar motor de video activo
         if (currentVideoMode === 'livekit') {
           if (!livekitRoom || livekitRoom.state === 'disconnected') {
@@ -16288,10 +16308,53 @@ window.setVideoStripMinimized = function(minimized) {
             startStudentVideoEngine('livekit');
           }
         } else if (currentVideoMode === 'p2p') {
+          // Limpiar peers caídos ('disconnected', 'failed', 'closed') para forzar reconexión limpia
+          Object.keys(webrtcPeers).forEach(pid => {
+            const pObj = webrtcPeers[pid];
+            const st = pObj && pObj.pc ? pObj.pc.connectionState : null;
+            const iceSt = pObj && pObj.pc ? pObj.pc.iceConnectionState : null;
+            if (!pObj || !pObj.pc || st === 'disconnected' || st === 'failed' || st === 'closed' || iceSt === 'disconnected' || iceSt === 'failed' || iceSt === 'closed') {
+              try {
+                if (pObj?.disconnectTimer) { clearTimeout(pObj.disconnectTimer); pObj.disconnectTimer = null; }
+                if (pObj?.pc) {
+                  pObj.pc.onicecandidate = null;
+                  pObj.pc.ontrack = null;
+                  pObj.pc.close();
+                }
+              } catch (e) {}
+              delete webrtcPeers[pid];
+            }
+          });
+
+          // Si el micrófono estaba encendido, verificar que el track local siga vivo y sin mute hardware
+          if (webrtcAudioEnabled) {
+            const curAudioTrack = p2pLocalStream ? p2pLocalStream.getAudioTracks()[0] : null;
+            const rawRef = curAudioTrack && curAudioTrack._rawTrack ? curAudioTrack._rawTrack : curAudioTrack;
+            const micNeedsRecovery = !curAudioTrack || curAudioTrack.readyState !== 'live' || curAudioTrack.muted || (rawRef && (rawRef.readyState !== 'live' || rawRef.muted));
+            if (micNeedsRecovery) {
+              console.warn('[P2P Student Audio] Micrófono muerto/silenciado tras despertar pantalla; recuperando captura...');
+              if (typeof recoverStudentP2PMicTrack === 'function') {
+                await recoverStudentP2PMicTrack('visibility-resume');
+              } else if (typeof changeActiveMicrophone === 'function') {
+                const savedMicId = localStorage.getItem('elt_pref_mic_id') || 'default';
+                await changeActiveMicrophone(savedMicId);
+                if (typeof syncP2PTracksToAllPeers === 'function') await syncP2PTracksToAllPeers();
+              }
+            }
+          }
+
           if (typeof announceWebRTCPresence === 'function') {
             announceWebRTCPresence();
           }
           try { refreshAllP2PBitrateProfiles(); } catch (e) {}
+          setTimeout(() => {
+            if (window.__eltStudentAudioCtx && window.__eltStudentAudioCtx.state === 'suspended' && typeof window.__eltStudentAudioCtx.resume === 'function') {
+              window.__eltStudentAudioCtx.resume().catch(() => {});
+            }
+            if (typeof unlockAllP2PRemoteAudio === 'function') {
+              try { unlockAllP2PRemoteAudio(); } catch (e) {}
+            }
+          }, 450);
         }
       } catch (err) {
         console.warn('[ELT Live] Error en verifyAndRestoreStudentConnection:', err);

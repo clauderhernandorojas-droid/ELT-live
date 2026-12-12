@@ -4552,18 +4552,18 @@
               noticeMsg = '🎙️ Audio: Estándar DF3 (105%) activado por el profesor.';
             } else if (mode === 'boost_notch') {
               try {
-                localStorage.setItem('elt_pref_df3_mode', 'auto');
+                localStorage.setItem('elt_pref_df3_mode', 'boost_notch');
                 sessionStorage.removeItem('elt_df3_disabled');
                 localStorage.setItem('elt_pref_dsp_mode', 'dsp');
                 localStorage.setItem('elt_pref_raw_audio', 'false');
-                localStorage.setItem('elt_pref_noise_suppression', 'false');
+                localStorage.setItem('elt_pref_noise_suppression', 'true');
                 localStorage.setItem('elt_pref_mic_gain', '1.75');
               } catch (e) {}
               if (typeof changeActiveMicrophone === 'function') {
                 await changeActiveMicrophone(activeMicId, { reuseSameDeviceTrack: true });
               }
               if (typeof window._eltSetMicGain === 'function') window._eltSetMicGain(1.75);
-              noticeMsg = '🎙️ Audio: Refuerzo vocal (+175%) activado por el profesor.';
+              noticeMsg = '🎙️ Audio: Refuerzo vocal + Anti-zumbido 50/60Hz (+175%) activado por el profesor.';
             } else {
               // raw_webrtc -> bypass DSP limpio con WebRTC + Opus 64 kbps
               try {
@@ -10862,10 +10862,17 @@
           newStream = new MediaStream([reusedRawTrack]);
           console.log('[MediaDevices] Reutilizando rawTrack vivo sin reiniciar getUserMedia:', reusedRawTrack.label);
         } else {
-          newStream = await navigator.mediaDevices.getUserMedia({
-            audio: getEltMicAudioConstraints(deviceId),
-            video: false
-          });
+          // Liberar el dispositivo de audio anterior ANTES de abrir el nuevo para evitar bloqueos en Windows/Bluetooth
+          if (typeof cleanupDeepFilter3Pipeline === 'function') {
+            cleanupDeepFilter3Pipeline('p2p', { stopRaw: true });
+          }
+          if (p2pLocalStream) {
+            p2pLocalStream.getAudioTracks().forEach(oldTrack => {
+              try { oldTrack.stop(); } catch (e) {}
+              try { p2pLocalStream.removeTrack(oldTrack); } catch (e) {}
+            });
+          }
+          newStream = await acquireMicStreamWithExactFallback(deviceId);
         }
 
         const processedStream = await createDeepFilter3Stream(newStream, 'p2p');
@@ -10920,7 +10927,7 @@
         if (typeof currentVideoMode !== 'undefined' && currentVideoMode === 'livekit' && typeof livekitRoom !== 'undefined' && livekitRoom) {
           try {
             if (webrtcAudioEnabled) {
-              await setLiveKitMicrophoneWithDF3(livekitRoom, true);
+              await setLiveKitMicrophoneWithDF3(livekitRoom, true, deviceId);
             } else {
               await livekitRoom.switchActiveDevice('audioinput', deviceId);
             }
@@ -10928,7 +10935,8 @@
             console.warn('[LiveKit] Error cambiando micrófono:', lkErr);
           }
         }
-        console.log('[MediaDevices] Micrófono cambiado en caliente:', newAudioTrack.label);
+        const effectiveRaw = newAudioTrack._rawTrack || newAudioTrack;
+        console.log('[MediaDevices] Micrófono cambiado en caliente:', effectiveRaw.label || newAudioTrack.label, 'deviceId:', effectiveRaw.getSettings ? effectiveRaw.getSettings().deviceId : '');
       } catch (err) {
         console.error('[MediaDevices] Error al cambiar micrófono:', err);
       }
@@ -11703,9 +11711,13 @@
         nsToggle.checked = localStorage.getItem('elt_pref_noise_suppression') === 'true';
         nsToggle.addEventListener('change', (e) => {
           const enabled = Boolean(e.target.checked);
-          try { localStorage.setItem('elt_pref_noise_suppression', enabled ? 'true' : 'false'); } catch (err) {}
+          try {
+            localStorage.setItem('elt_pref_noise_suppression', enabled ? 'true' : 'false');
+            localStorage.setItem('elt_pref_df3_mode', enabled ? 'auto' : 'direct');
+            if (enabled) sessionStorage.removeItem('elt_df3_disabled');
+          } catch (err) {}
           const activeMicId = document.getElementById('popoverMicSelect')?.value || localStorage.getItem('elt_pref_mic_id') || 'default';
-          changeActiveMicrophone(activeMicId);
+          changeActiveMicrophone(activeMicId, { reuseSameDeviceTrack: true });
         });
       }
 
@@ -12102,7 +12114,8 @@
 
     function shouldUseDeepFilter3() {
       try {
-        if (localStorage.getItem('elt_pref_df3_mode') === 'direct') return false;
+        const df3Mode = localStorage.getItem('elt_pref_df3_mode') || 'auto';
+        if (df3Mode === 'direct' || df3Mode === 'boost_notch') return false;
         if (sessionStorage.getItem('elt_df3_disabled') === '1') return false;
         if (typeof navigator !== 'undefined') {
           if (typeof navigator.hardwareConcurrency === 'number' && navigator.hardwareConcurrency < 4) return false;
@@ -12117,18 +12130,45 @@
       }
     }
 
-    function getEltMicAudioConstraints(deviceId) {
+    function getEltMicAudioConstraints(deviceId, opts = {}) {
+      const df3Active = shouldUseDeepFilter3();
+      const savedNs = typeof localStorage !== 'undefined' ? localStorage.getItem('elt_pref_noise_suppression') : null;
+      const nativeNs = df3Active ? false : (savedNs === 'false' ? false : true);
       const constraints = {
         echoCancellation: true,
-        noiseSuppression: !shouldUseDeepFilter3(),
+        noiseSuppression: nativeNs,
         autoGainControl: false,
         channelCount: 1,
         sampleRate: { ideal: 48000 }
       };
       if (deviceId && deviceId !== 'default') {
-        constraints.deviceId = { ideal: deviceId };
+        constraints.deviceId = opts.preferIdeal ? { ideal: deviceId } : { exact: deviceId };
       }
       return constraints;
+    }
+
+    async function acquireMicStreamWithExactFallback(deviceId) {
+      const targetId = deviceId || '';
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          audio: getEltMicAudioConstraints(targetId, { preferIdeal: false }),
+          video: false
+        });
+      } catch (err) {
+        const isConstraintErr = err && (err.name === 'OverconstrainedError' || err.name === 'NotFoundError' || err.name === 'ConstraintNotSatisfiedError');
+        if (isConstraintErr && targetId && targetId !== 'default') {
+          console.warn('[MediaDevices] deviceId exact falló (' + err.name + '), reintentando con ideal:', targetId);
+          try {
+            return await navigator.mediaDevices.getUserMedia({
+              audio: getEltMicAudioConstraints(targetId, { preferIdeal: true }),
+              video: false
+            });
+          } catch (err2) {
+            return await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          }
+        }
+        throw err;
+      }
     }
 
     async function restoreNativeNoiseSuppression(track) {
@@ -12415,12 +12455,190 @@
       return rawStream;
     }
 
+    async function attachBoostNotchAudioPipeline(rawStream, pipelineKey = 'p2p') {
+      if (!rawStream || typeof rawStream.getAudioTracks !== 'function') return rawStream;
+      const rawTrack = rawStream.getAudioTracks()[0];
+      if (!rawTrack || rawTrack.readyState !== 'live') return rawStream;
+      const AudioCtx = typeof window !== 'undefined' ? (window.AudioContext || window.webkitAudioContext) : null;
+      if (!AudioCtx) return await attachPassthroughVuMeterOnly(rawStream, pipelineKey);
+
+      cleanupDeepFilter3Pipeline(pipelineKey, { stopRaw: false });
+      let ctx = null;
+      let ownsCtx = false;
+      let sourceNode = null;
+      let highpass = null;
+      let notch50 = null;
+      let notch60 = null;
+      let notch120 = null;
+      let presence = null;
+      let gainNode = null;
+      let limiterNode = null;
+      let analyserNode = null;
+      let destination = null;
+      let cleaned = false;
+
+      const teardown = (stopRaw) => {
+        if (cleaned) return;
+        cleaned = true;
+        [sourceNode, highpass, notch50, notch60, notch120, presence, gainNode, limiterNode, analyserNode, destination].forEach(n => {
+          try { if (n) n.disconnect(); } catch (e) {}
+        });
+        if (ownsCtx) {
+          try { if (ctx && ctx.state !== 'closed') ctx.close(); } catch (e) {}
+          if (window.__eltStudentAudioCtx === ctx) window.__eltStudentAudioCtx = null;
+        }
+        if (window.__eltActiveAudioMeterKey === pipelineKey) {
+          window._eltGetVoiceLevel = function() { return 0; };
+          window.__eltActiveAudioMeterKey = null;
+        }
+        if (stopRaw) {
+          try { if (rawTrack && rawTrack.readyState === 'live') rawTrack.stop(); } catch (e) {}
+        }
+        if (window.__eltDf3Pipelines[pipelineKey] && window.__eltDf3Pipelines[pipelineKey].rawTrack === rawTrack) {
+          delete window.__eltDf3Pipelines[pipelineKey];
+        }
+      };
+
+      try {
+        if (window.__eltStudentAudioCtx && window.__eltStudentAudioCtx.state === 'running') {
+          ctx = window.__eltStudentAudioCtx;
+          ownsCtx = false;
+        } else {
+          ctx = new AudioCtx();
+          ownsCtx = true;
+          window.__eltStudentAudioCtx = ctx;
+        }
+        if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+          await ctx.resume().catch(() => {});
+        }
+        if (ctx.state !== 'running') {
+          teardown(false);
+          return await attachPassthroughVuMeterOnly(rawStream, pipelineKey);
+        }
+
+        sourceNode = ctx.createMediaStreamSource(new MediaStream([rawTrack]));
+
+        highpass = ctx.createBiquadFilter();
+        highpass.type = 'highpass';
+        highpass.frequency.value = 100;
+        highpass.Q.value = 0.7;
+
+        notch50 = ctx.createBiquadFilter();
+        notch50.type = 'notch';
+        notch50.frequency.value = 50;
+        notch50.Q.value = 10;
+
+        notch60 = ctx.createBiquadFilter();
+        notch60.type = 'notch';
+        notch60.frequency.value = 60;
+        notch60.Q.value = 10;
+
+        notch120 = ctx.createBiquadFilter();
+        notch120.type = 'notch';
+        notch120.frequency.value = 120;
+        notch120.Q.value = 12;
+
+        presence = ctx.createBiquadFilter();
+        presence.type = 'peaking';
+        presence.frequency.value = 3000;
+        presence.Q.value = 1.0;
+        presence.gain.value = 3.5;
+
+        gainNode = ctx.createGain();
+        gainNode.gain.value = readSavedEltMicGain();
+
+        limiterNode = ctx.createDynamicsCompressor();
+        limiterNode.threshold.value = -14;
+        limiterNode.knee.value = 12;
+        limiterNode.ratio.value = 4;
+        limiterNode.attack.value = 0.003;
+        limiterNode.release.value = 0.15;
+
+        analyserNode = ctx.createAnalyser();
+        analyserNode.fftSize = 256;
+        destination = ctx.createMediaStreamDestination();
+
+        sourceNode.connect(highpass);
+        highpass.connect(notch50);
+        notch50.connect(notch60);
+        notch60.connect(notch120);
+        notch120.connect(presence);
+        presence.connect(gainNode);
+        gainNode.connect(limiterNode);
+        limiterNode.connect(analyserNode);
+        analyserNode.connect(destination);
+
+        const rmsBuf = new Float32Array(analyserNode.fftSize);
+        const computeRms = () => {
+          if (cleaned || !analyserNode || rawTrack.readyState !== 'live' || !rawTrack.enabled || (typeof webrtcAudioEnabled !== 'undefined' && !webrtcAudioEnabled)) {
+            return 0;
+          }
+          analyserNode.getFloatTimeDomainData(rmsBuf);
+          let sumSq = 0;
+          for (let i = 0; i < rmsBuf.length; i++) sumSq += rmsBuf[i] * rmsBuf[i];
+          return Math.sqrt(sumSq / rmsBuf.length);
+        };
+
+        window.__eltActiveAudioMeterKey = pipelineKey;
+        window._eltGetVoiceLevel = () => Math.min(1, Math.max(0, computeRms() * 6.5));
+        window._eltSetMicGain = (val) => {
+          const n = parseFloat(val);
+          if (!Number.isFinite(n)) return;
+          const clamped = Math.min(2.0, Math.max(0.0, n));
+          try { localStorage.setItem('elt_pref_mic_gain', clamped.toFixed(2)); } catch (e) {}
+          if (!cleaned && gainNode && ctx && ctx.state !== 'closed') {
+            if (ctx.state === 'suspended' && typeof ctx.resume === 'function') ctx.resume().catch(() => {});
+            try { gainNode.gain.setTargetAtTime(clamped, ctx.currentTime, 0.02); } catch (e) { gainNode.gain.value = clamped; }
+          }
+        };
+
+        const outTrack = destination.stream.getAudioTracks()[0];
+        if (!outTrack) {
+          teardown(false);
+          return await attachPassthroughVuMeterOnly(rawStream, pipelineKey);
+        }
+        outTrack._eltDf3Processed = true;
+        outTrack._rawTrack = rawTrack;
+        outTrack._eltDf3Cleanup = (stopRaw = true) => teardown(stopRaw !== false);
+        const origStop = outTrack.stop.bind(outTrack);
+        outTrack._eltStopWithoutRaw = () => {
+          teardown(false);
+          try { origStop(); } catch (e) {}
+        };
+        outTrack.stop = () => {
+          teardown(true);
+          try { origStop(); } catch (e) {}
+        };
+        rawTrack.addEventListener('ended', () => teardown(false), { once: true });
+        window.__eltDf3Pipelines[pipelineKey] = {
+          rawTrack,
+          processedTrack: outTrack,
+          cleanup: (stopRaw = true) => teardown(stopRaw !== false)
+        };
+
+        const outStream = new MediaStream();
+        rawStream.getVideoTracks().forEach(vt => outStream.addTrack(vt));
+        outStream.addTrack(outTrack);
+        console.log('[ELT Live Audio] Modo Boost + Anti-Zumbido activo (HPF 100Hz + Notch 50/60/120Hz + Presencia 3kHz + Gain ' + gainNode.gain.value.toFixed(2) + 'x).');
+        return outStream;
+      } catch (e) {
+        teardown(false);
+        return await attachPassthroughVuMeterOnly(rawStream, pipelineKey);
+      }
+    }
+
     async function createDeepFilter3Stream(rawStream, pipelineKey = 'p2p') {
       if (!rawStream || typeof rawStream.getAudioTracks !== 'function') return rawStream;
       const audioTracks = rawStream.getAudioTracks();
       if (!audioTracks || audioTracks.length === 0) return rawStream;
       const rawTrack = audioTracks[0];
       if (!rawTrack || rawTrack._eltDf3Processed) return rawStream;
+
+      const requestedMode = (typeof localStorage !== 'undefined' && localStorage.getItem('elt_pref_df3_mode')) || 'auto';
+      if (requestedMode === 'boost_notch') {
+        await restoreNativeNoiseSuppression(rawTrack);
+        return await attachBoostNotchAudioPipeline(rawStream, pipelineKey);
+      }
 
       // Protección 1: Chequeo previo de hardware y soporte (0 ms)
       if (!shouldUseDeepFilter3()) {
@@ -12686,7 +12904,7 @@
       }
     }
 
-    async function setLiveKitMicrophoneWithDF3(room, enabled) {
+    async function setLiveKitMicrophoneWithDF3(room, enabled, explicitDeviceId) {
       if (!room || !room.localParticipant) return;
       if (!enabled) {
         cleanupDeepFilter3Pipeline('livekit');
@@ -12699,22 +12917,33 @@
         return;
       }
 
-      if (!shouldUseDeepFilter3()) {
+      const targetMicId = explicitDeviceId || localStorage.getItem('elt_pref_mic_id') || '';
+      const requestedMode = (typeof localStorage !== 'undefined' && localStorage.getItem('elt_pref_df3_mode')) || 'auto';
+      const needsCustomPipeline = shouldUseDeepFilter3() || requestedMode === 'boost_notch';
+
+      if (!needsCustomPipeline) {
         cleanupDeepFilter3Pipeline('livekit');
         if (window.__eltLkDf3Track) {
           try { await room.localParticipant.unpublishTrack(window.__eltLkDf3Track, true); } catch (e) {}
           window.__eltLkDf3Track = null;
         }
-        await room.localParticipant.setMicrophoneEnabled(true);
+        try {
+          if (targetMicId && targetMicId !== 'default') {
+            await room.localParticipant.setMicrophoneEnabled(true, { deviceId: { exact: targetMicId } });
+          } else {
+            await room.localParticipant.setMicrophoneEnabled(true);
+          }
+        } catch (lkExactErr) {
+          await room.localParticipant.setMicrophoneEnabled(true);
+          if (targetMicId && targetMicId !== 'default' && typeof room.switchActiveDevice === 'function') {
+            try { await room.switchActiveDevice('audioinput', targetMicId); } catch (e) {}
+          }
+        }
         return;
       }
 
       try {
-        const savedMicId = localStorage.getItem('elt_pref_mic_id') || '';
-        const rawStream = await navigator.mediaDevices.getUserMedia({
-          audio: getEltMicAudioConstraints(savedMicId),
-          video: false
-        });
+        const rawStream = await acquireMicStreamWithExactFallback(targetMicId);
         const processedStream = await createDeepFilter3Stream(rawStream, 'livekit');
         const processedTrack = processedStream.getAudioTracks()[0];
         if (!processedTrack) throw new Error('Sin pista de audio para LiveKit');

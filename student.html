@@ -3630,6 +3630,9 @@
     async function admitStudentToClass() {
       if (isAdmittedToClass) return;
       isAdmittedToClass = true;
+      if (typeof requestStudentScreenWakeLock === 'function') {
+        requestStudentScreenWakeLock();
+      }
 
       console.log('[ELT Live] Estudiante admitido oficialmente a la clase:', myName, 'Modo asignado:', assignedVideoMode);
 
@@ -3766,6 +3769,9 @@
 
       if (isAutoRejoin) {
         isAdmittedToClass = true;
+        if (typeof requestStudentScreenWakeLock === 'function') {
+          requestStudentScreenWakeLock();
+        }
         try {
           sessionStorage.setItem('elt_active_session', JSON.stringify({
             pin: pin,
@@ -3862,6 +3868,10 @@
             if (!uCleanName || uCleanName === myCleanName || u.peerId === webrtcPeerId) return;
 
             activeParticipantKeys.add(uCleanName);
+            if (window.__studentPeerLeaveTimers && window.__studentPeerLeaveTimers[uCleanName]) {
+              clearTimeout(window.__studentPeerLeaveTimers[uCleanName]);
+              delete window.__studentPeerLeaveTimers[uCleanName];
+            }
             if (u.name && !peers.includes(u.name)) {
               peers.push(u.name);
             }
@@ -3898,12 +3908,32 @@
         const state = myChannel.presenceState();
         const remaining = Array.isArray(state[key]) ? state[key].filter(Boolean) : [];
         if (remaining.length === 0 && Array.isArray(leftPresences)) {
+          const peerLeaveTimers = window.__studentPeerLeaveTimers || (window.__studentPeerLeaveTimers = {});
           leftPresences.forEach(lp => {
             // No retirar al profesor por micro-cortes de presencia para evitar parpadeos
             if (key === 'host' || (lp && lp.role === 'host')) return;
-            if (lp && typeof removeStudentRemoteVideoCard === 'function') {
-              removeStudentRemoteVideoCard(lp.peerId, lp.name, 'student');
+            const leaveKey = String((lp && lp.name) || key || '').trim().toLowerCase();
+            if (!leaveKey) return;
+            if (peerLeaveTimers[leaveKey]) {
+              clearTimeout(peerLeaveTimers[leaveKey]);
             }
+            // Margen de gracia de 9 segundos antes de retirar la tarjeta de un compañero por micro-corte o pantalla bloqueada
+            peerLeaveTimers[leaveKey] = setTimeout(() => {
+              delete peerLeaveTimers[leaveKey];
+              try {
+                if (myChannel) {
+                  const latestState = myChannel.presenceState();
+                  const stillPresent = Object.keys(latestState).some(k => {
+                    const arr = Array.isArray(latestState[k]) ? latestState[k].filter(Boolean) : [];
+                    return arr.some(u => String(u?.name || k || '').trim().toLowerCase() === leaveKey);
+                  });
+                  if (stillPresent) return;
+                }
+              } catch (e) {}
+              if (lp && typeof removeStudentRemoteVideoCard === 'function') {
+                removeStudentRemoteVideoCard(lp.peerId, lp.name, 'student');
+              }
+            }, 9000);
           });
         }
       });
@@ -10828,40 +10858,6 @@
       } catch (err) {
         console.warn('[P2P Student Audio] Error recuperando micrófono:', err);
       } finally {
-        __eltStudentMicRecoveryInFlight = false;
-      }
-    }
-
-    async function changeActiveMicrophone(deviceId, opts = {}) {
-      if (!deviceId) return;
-      localStorage.setItem('elt_pref_mic_id', deviceId);
-
-      if (!webrtcAudioEnabled && (!p2pLocalStream || !p2pLocalStream.getAudioTracks().length)) {
-        return;
-      }
-
-      try {
-        let reusedRawTrack = null;
-        if (opts && opts.reuseSameDeviceTrack) {
-          const currentTrack = (p2pLocalStream && p2pLocalStream.getAudioTracks()[0]) || (typeof originalMicTrack !== 'undefined' ? originalMicTrack : null);
-          const candidateRaw = currentTrack ? (currentTrack._rawTrack || currentTrack) : null;
-          if (candidateRaw && candidateRaw.readyState === 'live') {
-            const candidateDevId = typeof candidateRaw.getSettings === 'function' ? (candidateRaw.getSettings().deviceId || '') : '';
-            const isSameDevice = (candidateDevId && candidateDevId === deviceId) || deviceId === 'default' || !candidateDevId;
-            if (isSameDevice) {
-              reusedRawTrack = candidateRaw;
-            }
-          }
-        }
-
-        let newStream = null;
-        if (reusedRawTrack) {
-          if (typeof cleanupDeepFilter3Pipeline === 'function') {
-            cleanupDeepFilter3Pipeline('p2p', { stopRaw: false });
-          }
-          newStream = new MediaStream([reusedRawTrack]);
-          console.log('[MediaDevices] Reutilizando rawTrack vivo sin reiniciar getUserMedia:', reusedRawTrack.label);
-        } else {
           // Liberar el dispositivo de audio anterior ANTES de abrir el nuevo para evitar bloqueos en Windows/Bluetooth
           if (typeof cleanupDeepFilter3Pipeline === 'function') {
             cleanupDeepFilter3Pipeline('p2p', { stopRaw: true });
@@ -13276,7 +13272,13 @@
           try { await peerObj.audioSender.replaceTrack(micTrack || null); } catch (e) {}
         } else if (micTrack) {
           try {
-            peerObj.audioSender = peerObj.pc.addTrack(micTrack, p2pLocalStream);
+            const existingAudioTr = peerObj.pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'audio') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'));
+            if (existingAudioTr && existingAudioTr.sender) {
+              peerObj.audioSender = existingAudioTr.sender;
+              await peerObj.audioSender.replaceTrack(micTrack);
+            } else {
+              peerObj.audioSender = peerObj.pc.addTrack(micTrack, p2pLocalStream);
+            }
           } catch (e) {}
         }
 
@@ -13550,7 +13552,13 @@
           ensureRemoteVideoCard(remotePeerId, webrtcPeers[remotePeerId].name, remoteRole || webrtcPeers[remotePeerId].role);
           return webrtcPeers[remotePeerId].pc;
         }
-        try { webrtcPeers[remotePeerId].pc.close(); } catch (e) {}
+        try {
+          if (webrtcPeers[remotePeerId].disconnectTimer) {
+            clearTimeout(webrtcPeers[remotePeerId].disconnectTimer);
+            webrtcPeers[remotePeerId].disconnectTimer = null;
+          }
+          webrtcPeers[remotePeerId].pc.close();
+        } catch (e) {}
       }
 
       const pc = new RTCPeerConnection(resolvedWebRtcIceConfig || WEBRTC_ICE_SERVERS);
@@ -13640,7 +13648,13 @@
         if (evt.track) {
           remoteStream.getTracks().forEach(existing => {
             if (existing.kind === evt.track.kind && existing.id !== evt.track.id) {
-              remoteStream.removeTrack(existing);
+              if (evt.track.kind === 'audio') {
+                if (existing.readyState === 'ended') {
+                  try { remoteStream.removeTrack(existing); } catch (e) {}
+                }
+              } else {
+                remoteStream.removeTrack(existing);
+              }
             }
           });
           if (!remoteStream.getTracks().some(existing => existing.id === evt.track.id)) {
@@ -14438,6 +14452,9 @@
           return;
         }
         const dedupKey = getParticipantDedupKey(p.name, p.role);
+        if (dedupKey && window.__studentPeerLeaveTimers && window.__studentPeerLeaveTimers[dedupKey]) {
+          return;
+        }
         if (activeParticipantKeys && dedupKey && !activeParticipantKeys.has(dedupKey)) {
           removeStudentRemoteVideoCard(pid, p.name, p.role);
         }
@@ -14450,6 +14467,10 @@
           if (!dKey) return;
           if (seenKeys.has(dKey)) {
             cardEl.remove();
+            return;
+          }
+          if (window.__studentPeerLeaveTimers && window.__studentPeerLeaveTimers[dKey]) {
+            seenKeys.add(dKey);
             return;
           }
           const pid = cardEl.getAttribute('data-peer-id');
@@ -15325,6 +15346,9 @@
         originalMicTrack = null;
         originalCamTrack = null;
       }
+      if (typeof releaseStudentScreenWakeLock === 'function') {
+        releaseStudentScreenWakeLock();
+      }
     });
 
     window.addEventListener('pageshow', (e) => {
@@ -16085,6 +16109,9 @@ window.setVideoStripMinimized = function(minimized) {
     });
 
     async function leaveStudentSession() {
+      if (typeof releaseStudentScreenWakeLock === 'function') {
+        releaseStudentScreenWakeLock();
+      }
       // 1. Desconectar LiveKit Room si está activa
       if (typeof livekitRoom !== 'undefined' && livekitRoom) {
         try {
@@ -16592,8 +16619,39 @@ window.setVideoStripMinimized = function(minimized) {
       }
     }
 
+    // ==================== SCREEN WAKE LOCK (EVITAR APAGADO DE PANTALLA EN MÓVILES) ====================
+    let eltWakeLockSentinel = null;
+    async function requestStudentScreenWakeLock() {
+      try {
+        if (!('wakeLock' in navigator) || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
+        if (document.visibilityState !== 'visible') return;
+        if (eltWakeLockSentinel && !eltWakeLockSentinel.released) return;
+        const sentinel = await navigator.wakeLock.request('screen');
+        eltWakeLockSentinel = sentinel;
+        sentinel.addEventListener('release', () => {
+          if (eltWakeLockSentinel === sentinel) {
+            eltWakeLockSentinel = null;
+          }
+        });
+      } catch (err) {
+        // Ignorar si el navegador/dispositivo no soporta Wake Lock o está en modo de ahorro extremo
+      }
+    }
+
+    async function releaseStudentScreenWakeLock() {
+      if (!eltWakeLockSentinel) return;
+      const sentinel = eltWakeLockSentinel;
+      eltWakeLockSentinel = null;
+      try {
+        await sentinel.release();
+      } catch (err) {}
+    }
+
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
+        if (isAdmittedToClass) {
+          requestStudentScreenWakeLock();
+        }
         verifyAndRestoreStudentConnection();
       }
     });

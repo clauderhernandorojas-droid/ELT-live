@@ -13528,7 +13528,13 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           try { await peerObj.audioSender.replaceTrack(currentAudio || null); } catch (e) {}
         } else if (currentAudio) {
           try {
-            peerObj.audioSender = pc.addTrack(currentAudio, p2pLocalStream);
+            const existingAudioTr = pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'audio') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'));
+            if (existingAudioTr && existingAudioTr.sender) {
+              peerObj.audioSender = existingAudioTr.sender;
+              await peerObj.audioSender.replaceTrack(currentAudio);
+            } else {
+              peerObj.audioSender = pc.addTrack(currentAudio, p2pLocalStream);
+            }
           } catch (e) {}
         }
 
@@ -13549,10 +13555,29 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           return webrtcPeers[remotePeerId].pc;
         }
         try {
+          if (webrtcPeers[remotePeerId].audioStatsTimer) {
+            clearInterval(webrtcPeers[remotePeerId].audioStatsTimer);
+            webrtcPeers[remotePeerId].audioStatsTimer = null;
+          }
+          if (webrtcPeers[remotePeerId].disconnectTimer) {
+            clearTimeout(webrtcPeers[remotePeerId].disconnectTimer);
+            webrtcPeers[remotePeerId].disconnectTimer = null;
+          }
           webrtcPeers[remotePeerId].pc.onicecandidate = null;
           webrtcPeers[remotePeerId].pc.ontrack = null;
           webrtcPeers[remotePeerId].pc.close();
         } catch (e) {}
+      }
+
+      if (webrtcPeers[remotePeerId]) {
+        if (webrtcPeers[remotePeerId].audioStatsTimer) {
+          clearInterval(webrtcPeers[remotePeerId].audioStatsTimer);
+          webrtcPeers[remotePeerId].audioStatsTimer = null;
+        }
+        if (webrtcPeers[remotePeerId].disconnectTimer) {
+          clearTimeout(webrtcPeers[remotePeerId].disconnectTimer);
+          webrtcPeers[remotePeerId].disconnectTimer = null;
+        }
       }
 
       const pc = new RTCPeerConnection(resolvedWebRtcIceConfig || WEBRTC_ICE_SERVERS);
@@ -13637,7 +13662,14 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         if (evt.track) {
           remoteStream.getTracks().forEach(existing => {
             if (existing.kind === evt.track.kind && existing.id !== evt.track.id) {
-              remoteStream.removeTrack(existing);
+              // Para audio: conservar todos los tracks que sigan 'live' (no eliminar el track con voz si llega un segundo transceiver vacío)
+              if (evt.track.kind === 'audio') {
+                if (existing.readyState === 'ended') {
+                  try { remoteStream.removeTrack(existing); } catch (e) {}
+                }
+              } else {
+                remoteStream.removeTrack(existing);
+              }
             }
           });
           if (!remoteStream.getTracks().some(existing => existing.id === evt.track.id)) {
@@ -14697,6 +14729,28 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
     }
 
     function cleanupOrphanRemotePeerCards(activePeerIds, activeStudentNames) {
+      const isStudentAdmittedOrInGrace = (targetCleanName) => {
+        if (!targetCleanName) return false;
+        if (window.__studentDisconnectTimers && window.__studentDisconnectTimers[targetCleanName]) {
+          return true;
+        }
+        if (typeof studentsState === 'object' && studentsState) {
+          const matchedState = Object.entries(studentsState).some(([stKey, st]) => {
+            if (normalizeStudentPeerKey(stKey) === targetCleanName) return true;
+            if (st && normalizeStudentPeerKey(st.name || st.student_name) === targetCleanName) return true;
+            return false;
+          });
+          if (matchedState) return true;
+        }
+        if (typeof admittedStudentIds !== 'undefined' && admittedStudentIds && typeof waitingRoomStudents === 'object' && waitingRoomStudents) {
+          for (const sid of admittedStudentIds) {
+            const wName = waitingRoomStudents[sid]?.name;
+            if (wName && normalizeStudentPeerKey(wName) === targetCleanName) return true;
+          }
+        }
+        return false;
+      };
+
       Object.keys(webrtcPeers).forEach(pid => {
         const p = webrtcPeers[pid];
         if (!p) return;
@@ -14705,10 +14759,9 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           return;
         }
         const cleanName = normalizeStudentPeerKey(p && p.name);
-        // Blindaje: No podar si el alumno está registrado como admitido en studentsState
-        if (cleanName && typeof studentsState === 'object' && studentsState) {
-          const isAdmitted = Object.values(studentsState).some(st => normalizeStudentPeerKey(st.name || st.student_name) === cleanName);
-          if (isAdmitted) return;
+        // Blindaje: No podar si el alumno está registrado como admitido o en período de gracia en studentsState
+        if (isStudentAdmittedOrInGrace(cleanName)) {
+          return;
         }
         if (activeStudentNames && cleanName && !activeStudentNames.has(cleanName)) {
           if (!activePeerIds || !activePeerIds.has(pid)) {
@@ -14728,12 +14781,9 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
               return;
             }
             if (activeStudentNames && activeStudentNames.size > 0 && !activeStudentNames.has(sName)) {
-              if (typeof studentsState === 'object' && studentsState) {
-                const isAdmitted = Object.values(studentsState).some(st => normalizeStudentPeerKey(st.name || st.student_name) === sName);
-                if (isAdmitted) {
-                  seenNames.add(sName);
-                  return;
-                }
+              if (isStudentAdmittedOrInGrace(sName)) {
+                seenNames.add(sName);
+                return;
               }
               cardEl.remove();
               return;
@@ -14932,14 +14982,15 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           }
           p2pAudioEl.muted = false;
           p2pAudioEl.volume = 1.0;
+          const audioTracksKey = liveAudioTracks.map(t => t.id).sort().join(',');
           const currentSrcAudioTracks = (p2pAudioEl.srcObject && typeof p2pAudioEl.srcObject.getAudioTracks === 'function')
             ? p2pAudioEl.srcObject.getAudioTracks()
             : [];
-          const hasLiveSrcAudio = currentSrcAudioTracks.some(t => t.readyState === 'live' && t.id === activeAudioTrack.id);
-          if (p2pAudioEl.dataset.audioTrackId !== activeAudioTrack.id || !hasLiveSrcAudio) {
+          const hasAllLiveSrcAudio = liveAudioTracks.every(lt => currentSrcAudioTracks.some(t => t.readyState === 'live' && t.id === lt.id));
+          if (p2pAudioEl.dataset.audioTrackId !== audioTracksKey || !hasAllLiveSrcAudio) {
             p2pAudioEl.srcObject = new MediaStream(liveAudioTracks);
-            p2pAudioEl.dataset.audioTrackId = activeAudioTrack.id;
-            console.log('[P2P Audio] Track remoto reproduciendo en Host:', { peerId, name: peerObj.name, trackId: activeAudioTrack.id, audioTracks: liveAudioTracks.length, sinkId: p2pAudioEl.sinkId || 'default' });
+            p2pAudioEl.dataset.audioTrackId = audioTracksKey;
+            console.log('[P2P Audio] Track remoto reproduciendo en Host:', { peerId, name: peerObj.name, trackId: audioTracksKey, audioTracks: liveAudioTracks.length, sinkId: p2pAudioEl.sinkId || 'default' });
           }
           const sinkPromise = typeof applyAudioOutputDevice === 'function'
             ? Promise.resolve(applyAudioOutputDevice(p2pAudioEl))
@@ -14992,8 +15043,8 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           stats.forEach(report => {
             if (report && report.type === 'inbound-rtp' && (report.kind === 'audio' || report.mediaType === 'audio')) {
               foundAudio = true;
-              packets = Number(report.packetsReceived) || 0;
-              bytes = Number(report.bytesReceived) || 0;
+              packets += Number(report.packetsReceived) || 0;
+              bytes += Number(report.bytesReceived) || 0;
               if (typeof report.audioLevel === 'number') {
                 audioLevel = Math.max(audioLevel, report.audioLevel);
               }

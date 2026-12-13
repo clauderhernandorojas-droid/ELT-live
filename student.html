@@ -10940,7 +10940,10 @@
             const peer = webrtcPeers[peerId];
             if (peer && peer.audioSender) {
               try {
-                await peer.audioSender.replaceTrack(newAudioTrack);
+                const trackForPeer = typeof getOrCreateStudentPeerClonedAudioTrack === 'function'
+                  ? getOrCreateStudentPeerClonedAudioTrack(peer, newAudioTrack)
+                  : newAudioTrack;
+                await peer.audioSender.replaceTrack(trackForPeer);
               } catch (e) {
                 console.warn('[P2P Student Audio] replaceTrack falló, forzando syncP2PTracksToAllPeers:', e);
                 needsFullSync = true;
@@ -12142,8 +12145,19 @@
       }
     }
 
+    function isMobileDeviceForAudio() {
+      try {
+        const ua = (typeof navigator !== 'undefined' && navigator.userAgent) ? navigator.userAgent : '';
+        if (/Android|iPhone|iPad|iPod|Mobile|Opera Mini|IEMobile/i.test(ua)) return true;
+        if (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 1 && typeof window !== 'undefined' && window.innerWidth <= 1024) return true;
+      } catch (e) {}
+      return false;
+    }
+
     function shouldUseDeepFilter3() {
       try {
+        // En móviles omitir DeepFilterNet3 WASM para evitar latencia/retraso y usar procesamiento nativo del navegador
+        if (isMobileDeviceForAudio()) return false;
         const df3Mode = localStorage.getItem('elt_pref_df3_mode') || 'auto';
         if (df3Mode === 'direct' || df3Mode === 'boost_notch') return false;
         if (sessionStorage.getItem('elt_df3_disabled') === '1') return false;
@@ -12161,13 +12175,14 @@
     }
 
     function getEltMicAudioConstraints(deviceId, opts = {}) {
-      const df3Active = shouldUseDeepFilter3();
+      const isMobile = isMobileDeviceForAudio();
+      const df3Active = !isMobile && shouldUseDeepFilter3();
       const savedNs = typeof localStorage !== 'undefined' ? localStorage.getItem('elt_pref_noise_suppression') : null;
-      const nativeNs = df3Active ? false : (savedNs === 'false' ? false : true);
+      const nativeNs = isMobile ? true : (df3Active ? false : (savedNs === 'false' ? false : true));
       const constraints = {
         echoCancellation: true,
         noiseSuppression: nativeNs,
-        autoGainControl: false,
+        autoGainControl: isMobile ? true : false,
         channelCount: 1,
         sampleRate: { ideal: 48000 }
       };
@@ -13281,6 +13296,42 @@
       }
     }
 
+    function releaseStudentPeerClonedAudioTrack(peerObj) {
+      if (!peerObj) return;
+      if (peerObj.clonedAudioTrack) {
+        try {
+          if (peerObj.clonedAudioTrack._eltBaseTrackId && typeof peerObj.clonedAudioTrack.stop === 'function') {
+            peerObj.clonedAudioTrack.stop();
+          }
+        } catch (e) {}
+        peerObj.clonedAudioTrack = null;
+        peerObj.clonedAudioBaseId = null;
+      }
+    }
+
+    function getOrCreateStudentPeerClonedAudioTrack(peerObj, baseAudioTrack) {
+      if (!peerObj || !baseAudioTrack) return null;
+      if (peerObj.clonedAudioTrack && peerObj.clonedAudioTrack.readyState === 'live' && peerObj.clonedAudioBaseId === baseAudioTrack.id) {
+        peerObj.clonedAudioTrack.enabled = Boolean(webrtcAudioEnabled);
+        return peerObj.clonedAudioTrack;
+      }
+      releaseStudentPeerClonedAudioTrack(peerObj);
+      let trackForPeer = baseAudioTrack;
+      if (typeof baseAudioTrack.clone === 'function') {
+        try {
+          const cloned = baseAudioTrack.clone();
+          cloned._eltBaseTrackId = baseAudioTrack.id;
+          cloned.enabled = Boolean(webrtcAudioEnabled);
+          peerObj.clonedAudioTrack = cloned;
+          peerObj.clonedAudioBaseId = baseAudioTrack.id;
+          trackForPeer = cloned;
+        } catch (cloneErr) {
+          trackForPeer = baseAudioTrack;
+        }
+      }
+      return trackForPeer;
+    }
+
     async function syncP2PTracksToAllPeers(opts = {}) {
       if (currentVideoMode !== 'p2p') return;
       const muteOnly = Boolean(opts && opts.muteOnly);
@@ -13324,27 +13375,28 @@
           if (liveMicTrack._rawTrack) liveMicTrack._rawTrack.enabled = Boolean(webrtcAudioEnabled);
         }
         const hadAudioTrack = Boolean(peerObj.audioSender && peerObj.audioSender.track && peerObj.audioSender.track.readyState === 'live');
+        const peerAudioTrack = liveMicTrack ? getOrCreateStudentPeerClonedAudioTrack(peerObj, liveMicTrack) : null;
         let firstAudioAttach = false;
         if (peerObj.audioSender) {
-          if (liveMicTrack && peerObj.audioSender.track !== liveMicTrack) {
-            try { await peerObj.audioSender.replaceTrack(liveMicTrack); } catch (e) {}
+          if (peerAudioTrack && peerObj.audioSender.track !== peerAudioTrack) {
+            try { await peerObj.audioSender.replaceTrack(peerAudioTrack); } catch (e) {}
             if (!hadAudioTrack) {
               firstAudioAttach = true;
               needsRenegotiation = true;
             }
           }
-        } else if (liveMicTrack) {
+        } else if (peerAudioTrack) {
           try {
             const existingAudioTr = peerObj.pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'audio') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'));
             if (existingAudioTr && existingAudioTr.sender) {
               peerObj.audioSender = existingAudioTr.sender;
-              await peerObj.audioSender.replaceTrack(liveMicTrack);
+              await peerObj.audioSender.replaceTrack(peerAudioTrack);
               if (!hadAudioTrack) {
                 firstAudioAttach = true;
                 needsRenegotiation = true;
               }
             } else {
-              peerObj.audioSender = peerObj.pc.addTrack(liveMicTrack, p2pLocalStream);
+              peerObj.audioSender = peerObj.pc.addTrack(peerAudioTrack, new MediaStream([peerAudioTrack]));
               firstAudioAttach = true;
               needsRenegotiation = true;
             }
@@ -13581,6 +13633,21 @@
       peerObj.pendingOffer = false;
       peerObj.isNegotiating = true;
       try {
+        if (peerObj._initialTrackAttachPromise) {
+          try { await peerObj._initialTrackAttachPromise; } catch (e) {}
+        }
+        // Asegurar pista de audio live (clon por peer) adjunta antes de createOffer() para que el SDP anuncie ssrc/msid
+        if (p2pLocalStream && peerObj.audioSender) {
+          const liveAudio = p2pLocalStream.getAudioTracks().find(t => t.readyState === 'live') || null;
+          if (liveAudio) {
+            liveAudio.enabled = Boolean(webrtcAudioEnabled);
+            if (liveAudio._rawTrack) liveAudio._rawTrack.enabled = Boolean(webrtcAudioEnabled);
+            const peerAudioTrack = getOrCreateStudentPeerClonedAudioTrack(peerObj, liveAudio);
+            if (peerAudioTrack && peerObj.audioSender.track !== peerAudioTrack) {
+              try { await peerObj.audioSender.replaceTrack(peerAudioTrack); } catch (e) {}
+            }
+          }
+        }
         const offer = await pc.createOffer(offerOptions || {});
         if (pc.signalingState !== 'stable') {
           peerObj.pendingOffer = true;
@@ -13656,6 +13723,7 @@
             clearTimeout(webrtcPeers[remotePeerId].pendingOfferTimer);
             webrtcPeers[remotePeerId].pendingOfferTimer = null;
           }
+          releaseStudentPeerClonedAudioTrack(webrtcPeers[remotePeerId]);
           webrtcPeers[remotePeerId].pc.close();
         } catch (e) {}
       }
@@ -13681,6 +13749,8 @@
         isSharingScreen: Boolean(webrtcPeers[remotePeerId].isSharingScreen),
         videoSender: null,
         audioSender: null,
+        clonedAudioTrack: null,
+        clonedAudioBaseId: null,
         isNegotiating: false,
         pendingOfferId: null,
         pendingOfferTimer: null,
@@ -13710,22 +13780,29 @@
         }
       }
 
-      // Si ya tenemos pistas locales, adjuntarlas de inmediato a los transceivers
+      // Si ya tenemos pistas locales, adjuntarlas de inmediato a los transceivers (clon independiente de audio por peer)
+      const initReplacePromises = [];
       if (isSharingScreen && screenStream) {
-        const sVideo = screenStream.getVideoTracks()[0];
+        const sVideo = screenStream.getVideoTracks().find(t => t.readyState === 'live') || screenStream.getVideoTracks()[0];
         if (sVideo && webrtcPeers[remotePeerId].videoSender) {
-          webrtcPeers[remotePeerId].videoSender.replaceTrack(sVideo).catch(() => {});
+          initReplacePromises.push(webrtcPeers[remotePeerId].videoSender.replaceTrack(sVideo).catch(() => {}));
         }
       } else if (p2pLocalStream) {
-        const vTrack = webrtcVideoEnabled ? p2pLocalStream.getVideoTracks()[0] : null;
-        const aTrack = webrtcAudioEnabled ? p2pLocalStream.getAudioTracks()[0] : null;
+        const vTrack = webrtcVideoEnabled ? (p2pLocalStream.getVideoTracks().find(t => t.readyState === 'live') || p2pLocalStream.getVideoTracks()[0]) : null;
+        const aTrack = p2pLocalStream.getAudioTracks().find(t => t.readyState === 'live') || p2pLocalStream.getAudioTracks()[0] || null;
         if (vTrack && webrtcPeers[remotePeerId].videoSender) {
-          webrtcPeers[remotePeerId].videoSender.replaceTrack(vTrack).catch(() => {});
+          initReplacePromises.push(webrtcPeers[remotePeerId].videoSender.replaceTrack(vTrack).catch(() => {}));
         }
         if (aTrack && webrtcPeers[remotePeerId].audioSender) {
-          webrtcPeers[remotePeerId].audioSender.replaceTrack(aTrack).catch(() => {});
+          aTrack.enabled = Boolean(webrtcAudioEnabled);
+          if (aTrack._rawTrack) aTrack._rawTrack.enabled = Boolean(webrtcAudioEnabled);
+          const clonedForPeer = getOrCreateStudentPeerClonedAudioTrack(webrtcPeers[remotePeerId], aTrack);
+          initReplacePromises.push(webrtcPeers[remotePeerId].audioSender.replaceTrack(clonedForPeer).catch(() => {}));
         }
       }
+      webrtcPeers[remotePeerId]._initialTrackAttachPromise = initReplacePromises.length > 0
+        ? Promise.all(initReplacePromises)
+        : Promise.resolve();
 
       pc.onicecandidate = (evt) => {
         if (evt.candidate && myChannel && currentVideoMode === 'p2p') {
@@ -13804,6 +13881,25 @@
           if (peerObj?.disconnectTimer) {
             clearTimeout(peerObj.disconnectTimer);
             peerObj.disconnectTimer = null;
+          }
+          // Asegurar que el RTCRtpSender de audio tenga el clon vivo actualizado al conectar
+          if (p2pLocalStream && peerObj) {
+            const liveAudio = p2pLocalStream.getAudioTracks().find(t => t.readyState === 'live') || null;
+            if (liveAudio) {
+              liveAudio.enabled = Boolean(webrtcAudioEnabled);
+              if (liveAudio._rawTrack) liveAudio._rawTrack.enabled = Boolean(webrtcAudioEnabled);
+              const peerAudioTrack = getOrCreateStudentPeerClonedAudioTrack(peerObj, liveAudio);
+              const senderTrack = peerObj.audioSender ? peerObj.audioSender.track : null;
+              if (peerAudioTrack && (!senderTrack || senderTrack.readyState !== 'live' || senderTrack.id !== peerAudioTrack.id)) {
+                if (peerObj.audioSender) {
+                  peerObj.audioSender.replaceTrack(peerAudioTrack).catch(() => {
+                    if (typeof syncP2PTracksToAllPeers === 'function') syncP2PTracksToAllPeers();
+                  });
+                } else if (typeof syncP2PTracksToAllPeers === 'function') {
+                  syncP2PTracksToAllPeers();
+                }
+              }
+            }
           }
           refreshAllP2PBitrateProfiles();
         } else if (state === 'closed') {
@@ -14207,6 +14303,7 @@
     function closeAllP2PConnections() {
       Object.keys(webrtcPeers).forEach(pid => {
         const p = webrtcPeers[pid];
+        if (p) releaseStudentPeerClonedAudioTrack(p);
         if (p && p.pc) {
           try {
             p.pc.onicecandidate = null;
@@ -14552,6 +14649,11 @@
           clearTimeout(webrtcPeers[peerId].disconnectTimer);
           webrtcPeers[peerId].disconnectTimer = null;
         }
+        if (webrtcPeers[peerId].pendingOfferTimer) {
+          clearTimeout(webrtcPeers[peerId].pendingOfferTimer);
+          webrtcPeers[peerId].pendingOfferTimer = null;
+        }
+        releaseStudentPeerClonedAudioTrack(webrtcPeers[peerId]);
         if (webrtcPeers[peerId].pc) {
           try {
             webrtcPeers[peerId].pc.onicecandidate = null;
@@ -15253,13 +15355,16 @@
             const vTrack = isSharingScreen && screenStream
               ? screenStream.getVideoTracks().find(t => t.readyState === 'live') || null
               : (webrtcVideoEnabled ? p2pLocalStream.getVideoTracks().find(t => t.readyState === 'live') || null : null);
-            const aTrack = webrtcAudioEnabled ? p2pLocalStream.getAudioTracks().find(t => t.readyState === 'live') || null : null;
+            const aTrack = p2pLocalStream.getAudioTracks().find(t => t.readyState === 'live') || null;
 
             if (peerObj && peerObj.videoSender) {
               try { await peerObj.videoSender.replaceTrack(vTrack || null); } catch (e) {}
             }
-            if (peerObj && peerObj.audioSender) {
-              try { await peerObj.audioSender.replaceTrack(aTrack || null); } catch (e) {}
+            if (peerObj && peerObj.audioSender && aTrack) {
+              aTrack.enabled = Boolean(webrtcAudioEnabled);
+              if (aTrack._rawTrack) aTrack._rawTrack.enabled = Boolean(webrtcAudioEnabled);
+              const peerAudioTrack = getOrCreateStudentPeerClonedAudioTrack(peerObj, aTrack);
+              try { await peerObj.audioSender.replaceTrack(peerAudioTrack || null); } catch (e) {}
             }
           }
 

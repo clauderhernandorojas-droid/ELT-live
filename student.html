@@ -12435,6 +12435,23 @@
       if (!rawTrack || rawTrack.readyState !== 'live') return rawStream;
 
       cleanupDeepFilter3Pipeline(pipelineKey, { stopRaw: false });
+      // En móviles: evitar abrir AudioContext + MediaStreamAudioSourceNode sobre la pista del micrófono
+      // para mantener el HAL de Android/iOS en la ruta de baja latencia (VOICE_COMMUNICATION).
+      if (typeof isMobileDeviceForAudio === 'function' && isMobileDeviceForAudio()) {
+        window.__eltDf3Pipelines[pipelineKey] = {
+          rawTrack,
+          processedTrack: rawTrack,
+          cleanup: (stopRaw = true) => {
+            if (stopRaw) {
+              try { if (rawTrack && rawTrack.readyState === 'live') rawTrack.stop(); } catch (e) {}
+            }
+            if (window.__eltDf3Pipelines[pipelineKey] && window.__eltDf3Pipelines[pipelineKey].rawTrack === rawTrack) {
+              delete window.__eltDf3Pipelines[pipelineKey];
+            }
+          }
+        };
+        return rawStream;
+      }
       let ctx = null;
       let sourceNode = null;
       let analyserNode = null;
@@ -12680,7 +12697,8 @@
       if (!rawTrack || rawTrack._eltDf3Processed) return rawStream;
 
       const requestedMode = (typeof localStorage !== 'undefined' && localStorage.getItem('elt_pref_df3_mode')) || 'auto';
-      if (requestedMode === 'boost_notch') {
+      const isMobile = typeof isMobileDeviceForAudio === 'function' && isMobileDeviceForAudio();
+      if (requestedMode === 'boost_notch' && (!isMobile || window.__eltMobileExplicitBoostNotch === true)) {
         await restoreNativeNoiseSuppression(rawTrack);
         return await attachBoostNotchAudioPipeline(rawStream, pipelineKey);
       }
@@ -13583,10 +13601,11 @@
 
       let hasFmtp = false;
       const desiredParams = [
-        ['maxaveragebitrate', '64000'],
+        ['maxaveragebitrate', '36000'],
         ['useinbandfec', '1'],
         ['usedtx', '0'],
         ['cbr', '0'],
+        ['minptime', '10'],
         ['sprop-maxcapturerate', '48000']
       ];
       const fmtpRx = new RegExp('^a=fmtp:' + opusPt + '\\s*(.*)$', 'i');
@@ -13608,7 +13627,14 @@
       if (!hasFmtp) {
         const rtpIdx = out.findIndex(l => l.startsWith(`a=rtpmap:${opusPt} `));
         if (rtpIdx !== -1) {
-          out.splice(rtpIdx + 1, 0, `a=fmtp:${opusPt} maxaveragebitrate=64000;useinbandfec=1;usedtx=0;cbr=0;sprop-maxcapturerate=48000`);
+          out.splice(rtpIdx + 1, 0, `a=fmtp:${opusPt} maxaveragebitrate=36000;useinbandfec=1;usedtx=0;cbr=0;minptime=10;sprop-maxcapturerate=48000`);
+        }
+      }
+      const hasPtime = out.some(l => /^a=ptime:\d+/i.test(l));
+      if (!hasPtime) {
+        const fmtpIdx = out.findIndex(l => l.startsWith(`a=fmtp:${opusPt} `));
+        if (fmtpIdx !== -1) {
+          out.splice(fmtpIdx + 1, 0, 'a=ptime:20');
         }
       }
       const finalSdp = out.join('\r\n');
@@ -13844,6 +13870,12 @@
           if (evt.track.kind === 'video') {
             webrtcPeers[remotePeerId].videoEnabled = true;
           } else if (evt.track.kind === 'audio') {
+            if (evt.receiver) {
+              try {
+                if ('playoutDelayHint' in evt.receiver) evt.receiver.playoutDelayHint = 0.06;
+                if ('jitterBufferTarget' in evt.receiver) evt.receiver.jitterBufferTarget = 60;
+              } catch (jbErr) {}
+            }
             console.log('[P2P Audio] Track remoto recibido en Estudiante:', { peerId: remotePeerId, name: webrtcPeers[remotePeerId]?.name, trackId: evt.track.id, readyState: evt.track.readyState, muted: evt.track.muted });
           }
           evt.track.onunmute = () => {

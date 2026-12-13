@@ -13707,6 +13707,13 @@
             }
             updateStudentRemotePeerCardMedia(remotePeerId);
           };
+          evt.track.onmute = () => {
+            updateStudentRemotePeerCardMedia(remotePeerId);
+          };
+          evt.track.onended = () => {
+            try { remoteStream.removeTrack(evt.track); } catch (e) {}
+            updateStudentRemotePeerCardMedia(remotePeerId);
+          };
         } else if (evt.streams && evt.streams[0]) {
           evt.streams[0].getTracks().forEach(t => {
             if (!remoteStream.getTracks().some(existing => existing.id === t.id)) {
@@ -13859,50 +13866,84 @@
         }
       }
 
-      // Elemento de audio dedicado para P2P para reproducción ininterrumpida incluso con video oculto
-      if (currentVideoMode === 'p2p' && peerObj.stream && peerObj.stream.getAudioTracks().length > 0) {
-        const liveAudioTracks = (peerObj.stream.getAudioTracks() || []).filter(t => t.readyState === 'live');
-        const activeAudioTrack = liveAudioTracks[0] || null;
-        if (activeAudioTrack) {
-          let p2pAudioEl = document.getElementById(`webrtc_audio_${remotePeerId}`);
-          if (!p2pAudioEl) {
-            p2pAudioEl = document.createElement('audio');
-            p2pAudioEl.id = `webrtc_audio_${remotePeerId}`;
-            p2pAudioEl.setAttribute('data-p2p-peer', remotePeerId);
-            p2pAudioEl.autoplay = true;
-            p2pAudioEl.playsInline = true;
-            p2pAudioEl.setAttribute('playsinline', '');
-            p2pAudioEl.setAttribute('webkit-playsinline', '');
+      // Audio dedicado P2P en Estudiante: un elemento <audio> por cada track 'live' (priorizando !muted && enabled)
+      if (currentVideoMode === 'p2p' && peerObj.stream) {
+        const liveAudioTracks = (peerObj.stream.getAudioTracks() || [])
+          .filter(t => t.readyState === 'live')
+          .sort((a, b) => {
+            const scoreA = (!a.muted && a.enabled ? 2 : 0) + (!a.muted ? 1 : 0);
+            const scoreB = (!b.muted && b.enabled ? 2 : 0) + (!b.muted ? 1 : 0);
+            return scoreB - scoreA;
+          });
+        const liveTrackIds = new Set(liveAudioTracks.map(t => t.id));
+        document.querySelectorAll(`audio[data-p2p-peer="${remotePeerId}"]`).forEach(el => {
+          const tid = el.dataset.p2pTrackId || el.dataset.audioTrackId || '';
+          if (!tid || !liveTrackIds.has(tid)) {
+            try { el.pause(); el.srcObject = null; } catch (e) {}
+            el.remove();
+          }
+        });
+        if (liveAudioTracks.length > 0) {
+          liveAudioTracks.forEach((audioTrack, idx) => {
+            const desiredId = idx === 0 ? `webrtc_audio_${remotePeerId}` : `webrtc_audio_${remotePeerId}_${idx}`;
+            let p2pAudioEl = Array.from(document.querySelectorAll(`audio[data-p2p-peer="${remotePeerId}"]`))
+              .find(el => el.dataset.p2pTrackId === audioTrack.id) || null;
+            if (!p2pAudioEl) {
+              const existingById = document.getElementById(desiredId);
+              if (existingById && existingById.getAttribute('data-p2p-peer') === remotePeerId && (!existingById.dataset.p2pTrackId || !liveTrackIds.has(existingById.dataset.p2pTrackId))) {
+                p2pAudioEl = existingById;
+              } else {
+                p2pAudioEl = document.createElement('audio');
+                p2pAudioEl.setAttribute('data-p2p-peer', remotePeerId);
+                p2pAudioEl.autoplay = true;
+                p2pAudioEl.playsInline = true;
+                p2pAudioEl.setAttribute('playsinline', '');
+                p2pAudioEl.setAttribute('webkit-playsinline', '');
+                p2pAudioEl.muted = false;
+                p2pAudioEl.volume = 1.0;
+                document.body.appendChild(p2pAudioEl);
+              }
+            }
+            if (idx === 0) {
+              const otherPrimary = document.getElementById(`webrtc_audio_${remotePeerId}`);
+              if (otherPrimary && otherPrimary !== p2pAudioEl) {
+                otherPrimary.id = `webrtc_audio_${remotePeerId}_alt_${Date.now()}`;
+              }
+              p2pAudioEl.id = `webrtc_audio_${remotePeerId}`;
+            } else if (!p2pAudioEl.id || p2pAudioEl.id === `webrtc_audio_${remotePeerId}`) {
+              p2pAudioEl.id = desiredId;
+            }
             p2pAudioEl.muted = false;
             p2pAudioEl.volume = 1.0;
-            document.body.appendChild(p2pAudioEl);
-          }
-          p2pAudioEl.muted = false;
-          p2pAudioEl.volume = 1.0;
-          if (p2pAudioEl.dataset.audioTrackId !== activeAudioTrack.id) {
-            p2pAudioEl.srcObject = new MediaStream(liveAudioTracks);
-            p2pAudioEl.dataset.audioTrackId = activeAudioTrack.id;
-            console.log('[P2P Audio] Track remoto reproduciendo en Estudiante:', { peerId: remotePeerId, name: peerObj.name, trackId: activeAudioTrack.id, audioTracks: liveAudioTracks.length, sinkId: p2pAudioEl.sinkId || 'default' });
-          }
-          const sinkPromise = typeof applyAudioOutputDevice === 'function'
-            ? Promise.resolve(applyAudioOutputDevice(p2pAudioEl))
-            : Promise.resolve();
-          sinkPromise.finally(() => {
-            const playPromise = p2pAudioEl.play();
-            if (playPromise && typeof playPromise.catch === 'function') {
-              playPromise.catch(err => {
-                if (err && err.name !== 'AbortError') {
-                  console.warn('[P2P Student Audio] play() bloqueado por autoplay; reintentando en el próximo gesto del usuario:', err.name || err);
-                  const retryPlay = () => {
-                    const p = typeof applyAudioOutputDevice === 'function' ? Promise.resolve(applyAudioOutputDevice(p2pAudioEl)) : Promise.resolve();
-                    p.finally(() => { p2pAudioEl.play().catch(() => {}); });
-                  };
-                  ['pointerdown', 'click', 'keydown', 'touchstart'].forEach(ev => {
-                    document.addEventListener(ev, retryPlay, { once: true, passive: true });
-                  });
-                }
-              });
+            const currentSrcTrack = (p2pAudioEl.srcObject && typeof p2pAudioEl.srcObject.getAudioTracks === 'function')
+              ? p2pAudioEl.srcObject.getAudioTracks()[0]
+              : null;
+            if (p2pAudioEl.dataset.p2pTrackId !== audioTrack.id || !currentSrcTrack || currentSrcTrack.id !== audioTrack.id || currentSrcTrack.readyState !== 'live') {
+              p2pAudioEl.srcObject = new MediaStream([audioTrack]);
+              p2pAudioEl.dataset.p2pTrackId = audioTrack.id;
+              p2pAudioEl.dataset.audioTrackId = audioTrack.id;
+              console.log('[P2P Audio] Track remoto reproduciendo en Estudiante:', { peerId: remotePeerId, name: peerObj.name, trackId: audioTrack.id, muted: audioTrack.muted, trackIndex: idx, audioTracks: liveAudioTracks.length, sinkId: p2pAudioEl.sinkId || 'default' });
             }
+            const sinkPromise = typeof applyAudioOutputDevice === 'function'
+              ? Promise.resolve(applyAudioOutputDevice(p2pAudioEl))
+              : Promise.resolve();
+            sinkPromise.finally(() => {
+              const playPromise = p2pAudioEl.play();
+              if (playPromise && typeof playPromise.catch === 'function') {
+                playPromise.catch(err => {
+                  if (err && err.name !== 'AbortError') {
+                    console.warn('[P2P Student Audio] play() bloqueado por autoplay; reintentando en el próximo gesto del usuario:', err.name || err);
+                    const retryPlay = () => {
+                      const p = typeof applyAudioOutputDevice === 'function' ? Promise.resolve(applyAudioOutputDevice(p2pAudioEl)) : Promise.resolve();
+                      p.finally(() => { p2pAudioEl.play().catch(() => {}); });
+                    };
+                    ['pointerdown', 'click', 'keydown', 'touchstart'].forEach(ev => {
+                      document.addEventListener(ev, retryPlay, { once: true, passive: true });
+                    });
+                  }
+                });
+              }
+            });
           });
         }
       }
@@ -14449,6 +14490,7 @@
           strip.querySelectorAll(`[data-peer-id="${peerId}"]`).forEach(el => el.remove());
         }
         document.querySelectorAll(`audio[data-livekit-participant="${peerId}"]`).forEach(a => a.remove());
+        document.querySelectorAll(`audio[data-p2p-peer="${peerId}"]`).forEach(a => a.remove());
         const p2pAudio = document.getElementById(`webrtc_audio_${peerId}`);
         if (p2pAudio) p2pAudio.remove();
       }

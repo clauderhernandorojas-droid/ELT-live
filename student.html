@@ -13296,7 +13296,13 @@
           applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
         } else if (currentTrack) {
           try {
-            peerObj.videoSender = peerObj.pc.addTrack(currentTrack, p2pLocalStream);
+            const existingVideoTr = peerObj.pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'video') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'video'));
+            if (existingVideoTr && existingVideoTr.sender) {
+              peerObj.videoSender = existingVideoTr.sender;
+              await peerObj.videoSender.replaceTrack(currentTrack);
+            } else {
+              peerObj.videoSender = peerObj.pc.addTrack(currentTrack, p2pLocalStream);
+            }
             applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
           } catch (e) {}
         }
@@ -13546,12 +13552,32 @@
           peerObj.pendingOffer = true;
           return;
         }
+        const offerId = 'off_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
         const sanitizedOffer = sanitizeWebRTCSdp(offer);
         await pc.setLocalDescription(enhanceOpusSdp(sanitizedOffer));
+        peerObj.pendingOfferId = offerId;
+        if (peerObj.pendingOfferTimer) {
+          clearTimeout(peerObj.pendingOfferTimer);
+          peerObj.pendingOfferTimer = null;
+        }
+        peerObj.pendingOfferTimer = setTimeout(async () => {
+          peerObj.pendingOfferTimer = null;
+          if (webrtcPeers[remotePeerId] !== peerObj || peerObj.pc !== pc) return;
+          if (pc.signalingState === 'have-local-offer' && peerObj.pendingOfferId === offerId) {
+            console.warn(`[P2P Student] Oferta ${offerId} hacia ${remotePeerId} sin respuesta tras 7s; haciendo rollback para desbloquear señalización.`);
+            peerObj.pendingOfferId = null;
+            try { await pc.setLocalDescription({ type: 'rollback' }); } catch (rbErr) {}
+            if (peerObj.pendingOffer && pc.signalingState === 'stable') {
+              peerObj.pendingOffer = false;
+              setTimeout(() => createAndSendP2POffer(remotePeerId, peerObj.name, peerObj.role), 80);
+            }
+          }
+        }, 7000);
         myChannel.send({
           type: 'broadcast',
           event: 'WEBRTC_OFFER',
           payload: {
+            offerId,
             fromPeerId: webrtcPeerId,
             from: webrtcPeerId,
             fromName: getMyDisplayNameForWebRTC(),
@@ -13578,7 +13604,8 @@
       }
     }
 
-    function getOrCreateP2PPeerConnection(remotePeerId, remoteName, remoteRole) {
+    function getOrCreateP2PPeerConnection(remotePeerId, remoteName, remoteRole, opts) {
+      const forIncomingOffer = Boolean(opts && opts.forIncomingOffer);
       if (webrtcPeers[remotePeerId] && webrtcPeers[remotePeerId].pc) {
         const st = webrtcPeers[remotePeerId].pc.connectionState;
         if (st !== 'closed' && st !== 'failed') {
@@ -13590,6 +13617,10 @@
           if (webrtcPeers[remotePeerId].disconnectTimer) {
             clearTimeout(webrtcPeers[remotePeerId].disconnectTimer);
             webrtcPeers[remotePeerId].disconnectTimer = null;
+          }
+          if (webrtcPeers[remotePeerId].pendingOfferTimer) {
+            clearTimeout(webrtcPeers[remotePeerId].pendingOfferTimer);
+            webrtcPeers[remotePeerId].pendingOfferTimer = null;
           }
           webrtcPeers[remotePeerId].pc.close();
         } catch (e) {}
@@ -13617,27 +13648,32 @@
         videoSender: null,
         audioSender: null,
         isNegotiating: false,
+        pendingOfferId: null,
+        pendingOfferTimer: null,
         pendingIce: existingPendingIce.concat(bufferedEarlyIce),
         lastIceRestartTime: webrtcPeers[remotePeerId].lastIceRestartTime || 0,
         disconnectTimer: null
       });
 
-      // Transceivers sendrecv bidireccionales
-      try {
-        if (pc.getTransceivers().length === 0) {
-          const aTr = pc.addTransceiver('audio', { direction: 'sendrecv' });
-          webrtcPeers[remotePeerId].audioSender = aTr.sender;
-          const vTr = pc.addTransceiver('video', { direction: 'sendrecv' });
-          webrtcPeers[remotePeerId].videoSender = vTr.sender;
-        } else {
-          const transceivers = pc.getTransceivers();
-          const aTr = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') || transceivers[0];
-          const vTr = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'video') || transceivers[1];
-          if (aTr) webrtcPeers[remotePeerId].audioSender = aTr.sender;
-          if (vTr) webrtcPeers[remotePeerId].videoSender = vTr.sender;
+      // Transceivers sendrecv bidireccionales (omitir pre-creación al crear pc nuevo para responder oferta entrante,
+      // de modo que setRemoteDescription respete exactamente el orden de m-lines de la oferta remota)
+      if (!forIncomingOffer) {
+        try {
+          if (pc.getTransceivers().length === 0) {
+            const aTr = pc.addTransceiver('audio', { direction: 'sendrecv' });
+            webrtcPeers[remotePeerId].audioSender = aTr.sender;
+            const vTr = pc.addTransceiver('video', { direction: 'sendrecv' });
+            webrtcPeers[remotePeerId].videoSender = vTr.sender;
+          } else {
+            const transceivers = pc.getTransceivers();
+            const aTr = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') || transceivers[0];
+            const vTr = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'video') || transceivers[1];
+            if (aTr) webrtcPeers[remotePeerId].audioSender = aTr.sender;
+            if (vTr) webrtcPeers[remotePeerId].videoSender = vTr.sender;
+          }
+        } catch (trErr) {
+          console.warn('[P2P] Error configurando transceivers en Estudiante:', trErr);
         }
-      } catch (trErr) {
-        console.warn('[P2P] Error configurando transceivers en Estudiante:', trErr);
       }
 
       // Si ya tenemos pistas locales, adjuntarlas de inmediato a los transceivers
@@ -15084,7 +15120,7 @@
             return;
           }
 
-          const pc = getOrCreateP2PPeerConnection(fromId, remoteName, remoteRole);
+          const pc = getOrCreateP2PPeerConnection(fromId, remoteName, remoteRole, { forIncomingOffer: true });
           if (!pc) return;
 
           const peerObj = webrtcPeers[fromId];
@@ -15096,6 +15132,13 @@
 
           if (pc.signalingState !== 'stable') {
             // Perfect Negotiation (Student = polite): rollback para aceptar oferta del Host
+            if (peerObj) {
+              peerObj.pendingOfferId = null;
+              if (peerObj.pendingOfferTimer) {
+                clearTimeout(peerObj.pendingOfferTimer);
+                peerObj.pendingOfferTimer = null;
+              }
+            }
             try { await pc.setLocalDescription({ type: 'rollback' }); } catch (rb) {}
           }
 
@@ -15114,6 +15157,9 @@
           try {
             const transceivers = pc.getTransceivers();
             transceivers.forEach(tr => {
+              if (tr.direction === 'recvonly') {
+                try { tr.direction = 'sendrecv'; } catch (e) {}
+              }
               if (tr.sender) {
                 if (tr.sender.track && tr.sender.track.kind === 'audio') peerObj.audioSender = tr.sender;
                 else if (tr.sender.track && tr.sender.track.kind === 'video') peerObj.videoSender = tr.sender;
@@ -15148,6 +15194,7 @@
             type: 'broadcast',
             event: 'WEBRTC_ANSWER',
             payload: {
+              offerId: payload.offerId || null,
               fromPeerId: webrtcPeerId,
               from: webrtcPeerId,
               fromName: getMyDisplayNameForWebRTC(),
@@ -15198,10 +15245,19 @@
             console.warn(`[P2P] Omitiendo WEBRTC_ANSWER de ${fromId} porque signalingState es '${peerObj.pc.signalingState}' (esperado: have-local-offer).`);
             return;
           }
+          if (payload.offerId && peerObj.pendingOfferId && payload.offerId !== peerObj.pendingOfferId) {
+            console.warn(`[P2P Student] Ignorando WEBRTC_ANSWER obsoleta de ${fromId} (offerId=${payload.offerId}, esperado=${peerObj.pendingOfferId}).`);
+            return;
+          }
           if (payload.audioEnabled !== undefined) peerObj.audioEnabled = Boolean(payload.audioEnabled);
           if (payload.videoEnabled !== undefined) peerObj.videoEnabled = Boolean(payload.videoEnabled);
           const sanitizedAnswer = sanitizeWebRTCSdp(payload.sdp);
           await peerObj.pc.setRemoteDescription(new RTCSessionDescription(sanitizedAnswer));
+          peerObj.pendingOfferId = null;
+          if (peerObj.pendingOfferTimer) {
+            clearTimeout(peerObj.pendingOfferTimer);
+            peerObj.pendingOfferTimer = null;
+          }
 
             if (peerObj.pendingIce && peerObj.pendingIce.length > 0) {
               for (const cand of peerObj.pendingIce) {
@@ -15219,6 +15275,30 @@
             }
         } catch (e) {
           console.warn('[P2P] Error aplicando respuesta en Estudiante:', e);
+          const peerObj = webrtcPeers[fromId];
+          if (peerObj && peerObj.pc) {
+            const peerName = peerObj.name || 'Participante';
+            const peerRole = peerObj.role || 'student';
+            peerObj.pendingOfferId = null;
+            if (peerObj.pendingOfferTimer) {
+              clearTimeout(peerObj.pendingOfferTimer);
+              peerObj.pendingOfferTimer = null;
+            }
+            const isMlineMismatch = Boolean(e && (e.name === 'InvalidAccessError' || /m-lines/i.test(String(e.message || e))));
+            if (!isMlineMismatch && peerObj.pc.signalingState === 'have-local-offer') {
+              try { await peerObj.pc.setLocalDescription({ type: 'rollback' }); } catch (rbErr) {}
+            }
+            if (isMlineMismatch || peerObj.pc.signalingState !== 'stable') {
+              console.warn(`[P2P Student] Recreando RTCPeerConnection limpio para ${fromId} tras fallo en setRemoteDescription(answer).`);
+              try {
+                if (peerObj.disconnectTimer) { clearTimeout(peerObj.disconnectTimer); peerObj.disconnectTimer = null; }
+                peerObj.pc.onicecandidate = null;
+                peerObj.pc.ontrack = null;
+                peerObj.pc.close();
+              } catch (closeErr) {}
+              getOrCreateP2PPeerConnection(fromId, peerName, peerRole);
+            }
+          }
         }
       });
 

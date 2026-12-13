@@ -13519,7 +13519,13 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
         } else if (currentVideo) {
           try {
-            peerObj.videoSender = pc.addTrack(currentVideo, p2pLocalStream);
+            const existingVideoTr = pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'video') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'video'));
+            if (existingVideoTr && existingVideoTr.sender) {
+              peerObj.videoSender = existingVideoTr.sender;
+              await peerObj.videoSender.replaceTrack(currentVideo);
+            } else {
+              peerObj.videoSender = pc.addTrack(currentVideo, p2pLocalStream);
+            }
             applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
           } catch (e) {}
         }
@@ -13545,7 +13551,8 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       }
     }
 
-    function getOrCreateP2PPeerConnection(remotePeerId, remoteName) {
+    function getOrCreateP2PPeerConnection(remotePeerId, remoteName, opts) {
+      const forIncomingOffer = Boolean(opts && opts.forIncomingOffer);
       if (webrtcPeers[remotePeerId] && webrtcPeers[remotePeerId].pc) {
         const st = webrtcPeers[remotePeerId].pc.connectionState;
         const iceSt = webrtcPeers[remotePeerId].pc.iceConnectionState;
@@ -13563,6 +13570,10 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
             clearTimeout(webrtcPeers[remotePeerId].disconnectTimer);
             webrtcPeers[remotePeerId].disconnectTimer = null;
           }
+          if (webrtcPeers[remotePeerId].pendingOfferTimer) {
+            clearTimeout(webrtcPeers[remotePeerId].pendingOfferTimer);
+            webrtcPeers[remotePeerId].pendingOfferTimer = null;
+          }
           webrtcPeers[remotePeerId].pc.onicecandidate = null;
           webrtcPeers[remotePeerId].pc.ontrack = null;
           webrtcPeers[remotePeerId].pc.close();
@@ -13577,6 +13588,10 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         if (webrtcPeers[remotePeerId].disconnectTimer) {
           clearTimeout(webrtcPeers[remotePeerId].disconnectTimer);
           webrtcPeers[remotePeerId].disconnectTimer = null;
+        }
+        if (webrtcPeers[remotePeerId].pendingOfferTimer) {
+          clearTimeout(webrtcPeers[remotePeerId].pendingOfferTimer);
+          webrtcPeers[remotePeerId].pendingOfferTimer = null;
         }
       }
 
@@ -13596,6 +13611,8 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         videoSender: null,
         audioSender: null,
         isNegotiating: false,
+        pendingOfferId: null,
+        pendingOfferTimer: null,
         pendingIce: bufferedEarlyIce,
         lastIceRestartTime: 0,
         disconnectTimer: null
@@ -13603,22 +13620,25 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
       ensureRemotePeerCard(remotePeerId, webrtcPeers[remotePeerId].name);
 
-      // Transceivers sendrecv bidireccionales
-      try {
-        if (pc.getTransceivers().length === 0) {
-          const aTr = pc.addTransceiver('audio', { direction: 'sendrecv' });
-          webrtcPeers[remotePeerId].audioSender = aTr.sender;
-          const vTr = pc.addTransceiver('video', { direction: 'sendrecv' });
-          webrtcPeers[remotePeerId].videoSender = vTr.sender;
-        } else {
-          const transceivers = pc.getTransceivers();
-          const aTr = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') || transceivers[0];
-          const vTr = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'video') || transceivers[1];
-          if (aTr) webrtcPeers[remotePeerId].audioSender = aTr.sender;
-          if (vTr) webrtcPeers[remotePeerId].videoSender = vTr.sender;
+      // Transceivers sendrecv bidireccionales (omitir pre-creación si se crea pc nuevo para responder oferta entrante,
+      // de modo que setRemoteDescription respete exactamente el orden de m-lines de la oferta remota)
+      if (!forIncomingOffer) {
+        try {
+          if (pc.getTransceivers().length === 0) {
+            const aTr = pc.addTransceiver('audio', { direction: 'sendrecv' });
+            webrtcPeers[remotePeerId].audioSender = aTr.sender;
+            const vTr = pc.addTransceiver('video', { direction: 'sendrecv' });
+            webrtcPeers[remotePeerId].videoSender = vTr.sender;
+          } else {
+            const transceivers = pc.getTransceivers();
+            const aTr = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') || transceivers[0];
+            const vTr = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'video') || transceivers[1];
+            if (aTr) webrtcPeers[remotePeerId].audioSender = aTr.sender;
+            if (vTr) webrtcPeers[remotePeerId].videoSender = vTr.sender;
+          }
+        } catch (trErr) {
+          console.warn('[P2P] Error configurando transceivers:', trErr);
         }
-      } catch (trErr) {
-        console.warn('[P2P] Error configurando transceivers:', trErr);
       }
 
       if (isSharingScreen && screenStream) {
@@ -14040,12 +14060,32 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           peerObj.pendingOffer = true;
           return;
         }
+        const offerId = 'off_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
         const sanitizedOffer = sanitizeWebRTCSdp(offer);
         await pc.setLocalDescription(enhanceOpusSdp(sanitizedOffer));
+        peerObj.pendingOfferId = offerId;
+        if (peerObj.pendingOfferTimer) {
+          clearTimeout(peerObj.pendingOfferTimer);
+          peerObj.pendingOfferTimer = null;
+        }
+        peerObj.pendingOfferTimer = setTimeout(async () => {
+          peerObj.pendingOfferTimer = null;
+          if (webrtcPeers[remotePeerId] !== peerObj || peerObj.pc !== pc) return;
+          if (pc.signalingState === 'have-local-offer' && peerObj.pendingOfferId === offerId) {
+            console.warn(`[P2P Host] Oferta ${offerId} hacia ${remotePeerId} sin respuesta tras 7s; haciendo rollback para desbloquear señalización.`);
+            peerObj.pendingOfferId = null;
+            try { await pc.setLocalDescription({ type: 'rollback' }); } catch (rbErr) {}
+            if (peerObj.pendingOffer && pc.signalingState === 'stable') {
+              peerObj.pendingOffer = false;
+              setTimeout(() => createAndSendP2POffer(remotePeerId, peerObj.name), 80);
+            }
+          }
+        }, 7000);
         roomChannel.send({
           type: 'broadcast',
           event: 'WEBRTC_OFFER',
           payload: {
+            offerId,
             fromPeerId: webrtcMyPeerId,
             from: webrtcMyPeerId,
             fromName: webrtcMyDisplayName,
@@ -15237,7 +15277,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
         try {
           const remoteName = payload.fromName || payload.name || 'Alumno';
-          const pc = getOrCreateP2PPeerConnection(fromId, remoteName);
+          const pc = getOrCreateP2PPeerConnection(fromId, remoteName, { forIncomingOffer: true });
           const peerObj = webrtcPeers[fromId];
           if (peerObj) {
             peerObj.audioEnabled = Boolean(payload.audioEnabled ?? payload.audio);
@@ -15265,6 +15305,9 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           try {
             const transceivers = pc.getTransceivers();
             transceivers.forEach(tr => {
+              if (tr.direction === 'recvonly') {
+                try { tr.direction = 'sendrecv'; } catch (e) {}
+              }
               if (tr.sender) {
                 if (tr.sender.track && tr.sender.track.kind === 'audio') peerObj.audioSender = tr.sender;
                 else if (tr.sender.track && tr.sender.track.kind === 'video') peerObj.videoSender = tr.sender;
@@ -15298,6 +15341,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
             type: 'broadcast',
             event: 'WEBRTC_ANSWER',
             payload: {
+              offerId: payload.offerId || null,
               fromPeerId: webrtcMyPeerId,
               from: webrtcMyPeerId,
               fromName: webrtcMyDisplayName,
@@ -15335,29 +15379,65 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
         try {
           const peerObj = webrtcPeers[fromId];
-          if (peerObj && peerObj.pc && peerObj.pc.signalingState === 'have-local-offer') {
-            if (payload.audioEnabled !== undefined) peerObj.audioEnabled = Boolean(payload.audioEnabled);
-            if (payload.videoEnabled !== undefined) peerObj.videoEnabled = Boolean(payload.videoEnabled);
-            const sanitizedAnswer = sanitizeWebRTCSdp(payload.sdp);
-            await peerObj.pc.setRemoteDescription(new RTCSessionDescription(sanitizedAnswer));
+          if (!peerObj || !peerObj.pc) return;
+          if (peerObj.pc.signalingState !== 'have-local-offer') {
+            return;
+          }
+          if (payload.offerId && peerObj.pendingOfferId && payload.offerId !== peerObj.pendingOfferId) {
+            console.warn(`[P2P Host] Ignorando WEBRTC_ANSWER obsoleta de ${fromId} (offerId=${payload.offerId}, esperado=${peerObj.pendingOfferId}).`);
+            return;
+          }
+          if (payload.audioEnabled !== undefined) peerObj.audioEnabled = Boolean(payload.audioEnabled);
+          if (payload.videoEnabled !== undefined) peerObj.videoEnabled = Boolean(payload.videoEnabled);
+          const sanitizedAnswer = sanitizeWebRTCSdp(payload.sdp);
+          await peerObj.pc.setRemoteDescription(new RTCSessionDescription(sanitizedAnswer));
+          peerObj.pendingOfferId = null;
+          if (peerObj.pendingOfferTimer) {
+            clearTimeout(peerObj.pendingOfferTimer);
+            peerObj.pendingOfferTimer = null;
+          }
 
-            if (peerObj.pendingIce && peerObj.pendingIce.length > 0) {
-              for (const cand of peerObj.pendingIce) {
-                try { await peerObj.pc.addIceCandidate(new RTCIceCandidate(cand)); } catch (e) {}
-              }
-              peerObj.pendingIce = [];
+          if (peerObj.pendingIce && peerObj.pendingIce.length > 0) {
+            for (const cand of peerObj.pendingIce) {
+              try { await peerObj.pc.addIceCandidate(new RTCIceCandidate(cand)); } catch (e) {}
             }
-            updateRemotePeerCardMedia(fromId);
-            if (peerObj.videoSender) {
-              applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
-            }
-            if (peerObj.pendingOffer && peerObj.pc.signalingState === 'stable') {
-              peerObj.pendingOffer = false;
-              setTimeout(() => createAndSendP2POffer(fromId, peerObj.name), 50);
-            }
+            peerObj.pendingIce = [];
+          }
+          updateRemotePeerCardMedia(fromId);
+          if (peerObj.videoSender) {
+            applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
+          }
+          if (peerObj.pendingOffer && peerObj.pc.signalingState === 'stable') {
+            peerObj.pendingOffer = false;
+            setTimeout(() => createAndSendP2POffer(fromId, peerObj.name), 50);
           }
         } catch (e) {
           console.warn('[P2P] Error aplicando respuesta:', e);
+          const peerObj = webrtcPeers[fromId];
+          if (peerObj && peerObj.pc) {
+            const peerName = peerObj.name || 'Alumno';
+            peerObj.pendingOfferId = null;
+            if (peerObj.pendingOfferTimer) {
+              clearTimeout(peerObj.pendingOfferTimer);
+              peerObj.pendingOfferTimer = null;
+            }
+            const isMlineMismatch = Boolean(e && (e.name === 'InvalidAccessError' || /m-lines/i.test(String(e.message || e))));
+            if (!isMlineMismatch && peerObj.pc.signalingState === 'have-local-offer') {
+              try { await peerObj.pc.setLocalDescription({ type: 'rollback' }); } catch (rbErr) {}
+            }
+            if (isMlineMismatch || peerObj.pc.signalingState !== 'stable') {
+              console.warn(`[P2P Host] Recreando RTCPeerConnection limpio para ${fromId} tras fallo en setRemoteDescription(answer).`);
+              try {
+                if (peerObj.audioStatsTimer) { clearInterval(peerObj.audioStatsTimer); peerObj.audioStatsTimer = null; }
+                if (peerObj.disconnectTimer) { clearTimeout(peerObj.disconnectTimer); peerObj.disconnectTimer = null; }
+                peerObj.pc.onicecandidate = null;
+                peerObj.pc.ontrack = null;
+                peerObj.pc.close();
+              } catch (closeErr) {}
+              getOrCreateP2PPeerConnection(fromId, peerName);
+              setTimeout(() => createAndSendP2POffer(fromId, peerName), 150);
+            }
+          }
         }
       });
 

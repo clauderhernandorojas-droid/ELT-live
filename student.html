@@ -14468,8 +14468,8 @@
     }
 
     function announceWebRTCPresence() {
-      if (!myChannel) return;
-      myChannel.send({
+      if (!myChannel) return Promise.resolve('no-channel');
+      return myChannel.send({
         type: 'broadcast',
         event: 'WEBRTC_JOIN',
         payload: {
@@ -16663,42 +16663,108 @@ window.setVideoStripMinimized = function(minimized) {
 
     // ==================== RESILIENCIA ANTE SEÑAL DÉBIL Y SEGUNDO PLANO EN MÓVILES ====================
     let isRestoringConnection = false;
+    let lastStudentHiddenAt = 0;
+    let deferredWakeCheckTimer = null;
 
-    async function verifyAndRestoreStudentConnection() {
+    function closeStudentP2PPeersForReconnect(onlyBroken = false) {
+      Object.keys(webrtcPeers).forEach(pid => {
+        const pObj = webrtcPeers[pid];
+        const st = pObj && pObj.pc ? pObj.pc.connectionState : null;
+        const iceSt = pObj && pObj.pc ? pObj.pc.iceConnectionState : null;
+        const isBroken = !pObj || !pObj.pc || st === 'disconnected' || st === 'failed' || st === 'closed' || iceSt === 'disconnected' || iceSt === 'failed' || iceSt === 'closed';
+        if (!onlyBroken || isBroken) {
+          try {
+            if (pObj?.disconnectTimer) { clearTimeout(pObj.disconnectTimer); pObj.disconnectTimer = null; }
+            if (pObj?.pendingOfferTimer) { clearTimeout(pObj.pendingOfferTimer); pObj.pendingOfferTimer = null; }
+            if (pObj?.pc) {
+              pObj.pc.onicecandidate = null;
+              pObj.pc.ontrack = null;
+              pObj.pc.close();
+            }
+          } catch (e) {}
+          delete webrtcPeers[pid];
+        }
+      });
+    }
+
+    function forceCleanSupabaseChannelReconnect(reason) {
+      console.warn(`[ELT Live] Forzando reconexión limpia de Supabase Realtime (${reason})...`);
+      if (currentVideoMode === 'p2p') {
+        closeStudentP2PPeersForReconnect(false);
+      }
+      try {
+        if (myChannel) myChannel.unsubscribe();
+      } catch (e) {}
+      try {
+        if (typeof sbClient !== 'undefined' && sbClient && sbClient.realtime) {
+          if (typeof sbClient.realtime.isConnected === 'function' && !sbClient.realtime.isConnected()) {
+            if (typeof sbClient.realtime.connect === 'function') {
+              sbClient.realtime.connect();
+            }
+          }
+        }
+      } catch (e) {}
+      initiateStudentSession(currentRoomPin, myName, true);
+    }
+
+    async function verifyAndRestoreStudentConnection(opts = {}) {
       if (!isAdmittedToClass || !currentRoomPin || !myName || isRestoringConnection) return;
       isRestoringConnection = true;
-      console.log('[ELT Live] Verificando estado de conexión al volver de segundo plano / red online...');
+      const hiddenDurationMs = Number(opts && opts.hiddenDurationMs) || 0;
+      const wasLongHidden = hiddenDurationMs >= 3000;
+      console.log(`[ELT Live] Verificando estado de conexión al volver de segundo plano / red online... (oculto=${hiddenDurationMs}ms)`);
 
       try {
         const channelState = myChannel ? myChannel.state : null;
-        if (!myChannel || channelState === 'closed' || channelState === 'errored') {
-          console.warn('[ELT Live] Canal de señalización reconectando...');
-          try {
-            if (myChannel) myChannel.unsubscribe();
-          } catch (e) {}
-          initiateStudentSession(currentRoomPin, myName, true);
+        const realtimeConnected = (typeof sbClient !== 'undefined' && sbClient && sbClient.realtime && typeof sbClient.realtime.isConnected === 'function')
+          ? sbClient.realtime.isConnected()
+          : true;
+        const wsReadyState = (typeof sbClient !== 'undefined' && sbClient && sbClient.realtime && sbClient.realtime.conn)
+          ? sbClient.realtime.conn.readyState
+          : 1;
+        const socketIsDead = !myChannel || channelState === 'closed' || channelState === 'errored' || !realtimeConnected || wsReadyState !== 1;
+
+        if (socketIsDead) {
+          forceCleanSupabaseChannelReconnect(`channelState=${channelState}, connected=${realtimeConnected}, ws=${wsReadyState}`);
           return;
         }
 
         // Renovar presencia activa en el canal de Supabase
         try {
-          await myChannel.track({
-            name: myName,
-            role: 'student',
-            peerId: webrtcPeerId,
-            studentId: myStudentId,
-            audioEnabled: webrtcAudioEnabled,
-            videoEnabled: webrtcVideoEnabled,
-            joinedAt: new Date().toISOString()
-          });
+          await Promise.race([
+            myChannel.track({
+              name: myName,
+              role: 'student',
+              peerId: webrtcPeerId,
+              studentId: myStudentId,
+              audioEnabled: webrtcAudioEnabled,
+              videoEnabled: webrtcVideoEnabled,
+              joinedAt: new Date().toISOString()
+            }),
+            new Promise(resolve => setTimeout(resolve, 2500))
+          ]);
         } catch (e) {}
 
-        // Enviar aviso de presencia y solicitar lección y diapositiva actual
-        myChannel.send({
-          type: 'broadcast',
-          event: 'STUDENT_JOIN',
-          payload: { studentId: myStudentId, studentName: myName, peerId: webrtcPeerId }
-        });
+        // Probar envío real sobre el WebSocket para detectar sockets zombis aunque myChannel.state diga 'joined'
+        let joinSendResult = 'ok';
+        try {
+          joinSendResult = await Promise.race([
+            myChannel.send({
+              type: 'broadcast',
+              event: 'STUDENT_JOIN',
+              payload: { studentId: myStudentId, studentName: myName, peerId: webrtcPeerId }
+            }),
+            new Promise(resolve => setTimeout(() => resolve('timeout'), 2500))
+          ]);
+        } catch (e) {
+          joinSendResult = 'error';
+        }
+
+        if (joinSendResult !== 'ok') {
+          forceCleanSupabaseChannelReconnect(`STUDENT_JOIN send=${joinSendResult}`);
+          return;
+        }
+
         myChannel.send({
           type: 'broadcast',
           event: 'REQUEST_LESSON',
@@ -16720,31 +16786,17 @@ window.setVideoStripMinimized = function(minimized) {
             startStudentVideoEngine('livekit');
           }
         } else if (currentVideoMode === 'p2p') {
-          // Limpiar peers caídos ('disconnected', 'failed', 'closed') para forzar reconexión limpia
-          Object.keys(webrtcPeers).forEach(pid => {
-            const pObj = webrtcPeers[pid];
-            const st = pObj && pObj.pc ? pObj.pc.connectionState : null;
-            const iceSt = pObj && pObj.pc ? pObj.pc.iceConnectionState : null;
-            if (!pObj || !pObj.pc || st === 'disconnected' || st === 'failed' || st === 'closed' || iceSt === 'disconnected' || iceSt === 'failed' || iceSt === 'closed') {
-              try {
-                if (pObj?.disconnectTimer) { clearTimeout(pObj.disconnectTimer); pObj.disconnectTimer = null; }
-                if (pObj?.pc) {
-                  pObj.pc.onicecandidate = null;
-                  pObj.pc.ontrack = null;
-                  pObj.pc.close();
-                }
-              } catch (e) {}
-              delete webrtcPeers[pid];
-            }
-          });
+          // Si la pantalla estuvo apagada >= 3s, cerrar todos los peers P2P zombis para forzar un enlace fresco;
+          // en pausas breves, cerrar solo los que ya reporten desconexión o fallo.
+          closeStudentP2PPeersForReconnect(!wasLongHidden);
 
-          // Si el micrófono estaba encendido, verificar que el track local siga vivo y sin mute hardware
+          // Si el micrófono estaba encendido, verificar que el track local siga vivo o re-capturar tras bloqueo prolongado
           if (webrtcAudioEnabled) {
             const curAudioTrack = p2pLocalStream ? p2pLocalStream.getAudioTracks()[0] : null;
             const rawRef = curAudioTrack && curAudioTrack._rawTrack ? curAudioTrack._rawTrack : curAudioTrack;
-            const micNeedsRecovery = !curAudioTrack || curAudioTrack.readyState !== 'live' || curAudioTrack.muted || (rawRef && (rawRef.readyState !== 'live' || rawRef.muted));
+            const micNeedsRecovery = wasLongHidden || !curAudioTrack || curAudioTrack.readyState !== 'live' || curAudioTrack.muted || (rawRef && (rawRef.readyState !== 'live' || rawRef.muted));
             if (micNeedsRecovery) {
-              console.warn('[P2P Student Audio] Micrófono muerto/silenciado tras despertar pantalla; recuperando captura...');
+              console.warn('[P2P Student Audio] Recuperando captura de micrófono tras despertar pantalla...');
               if (typeof recoverStudentP2PMicTrack === 'function') {
                 await recoverStudentP2PMicTrack('visibility-resume');
               } else if (typeof changeActiveMicrophone === 'function') {
@@ -16756,7 +16808,19 @@ window.setVideoStripMinimized = function(minimized) {
           }
 
           if (typeof announceWebRTCPresence === 'function') {
-            announceWebRTCPresence();
+            let announceResult = 'ok';
+            try {
+              announceResult = await Promise.race([
+                announceWebRTCPresence(),
+                new Promise(resolve => setTimeout(() => resolve('timeout'), 2500))
+              ]);
+            } catch (e) {
+              announceResult = 'error';
+            }
+            if (announceResult !== 'ok') {
+              forceCleanSupabaseChannelReconnect(`WEBRTC_JOIN send=${announceResult}`);
+              return;
+            }
           }
           try { refreshAllP2PBitrateProfiles(); } catch (e) {}
           setTimeout(() => {
@@ -16767,11 +16831,43 @@ window.setVideoStripMinimized = function(minimized) {
               try { unlockAllP2PRemoteAudio(); } catch (e) {}
             }
           }, 450);
+
+          // Chequeo diferido a los 2.5s tras despertar: verificar que el WebSocket siga vivo y que ICE haya conectado
+          if (deferredWakeCheckTimer) clearTimeout(deferredWakeCheckTimer);
+          deferredWakeCheckTimer = setTimeout(() => {
+            deferredWakeCheckTimer = null;
+            if (document.visibilityState !== 'visible' || !isAdmittedToClass || currentVideoMode !== 'p2p') return;
+            if (window.__eltStudentAudioCtx && window.__eltStudentAudioCtx.state === 'suspended' && typeof window.__eltStudentAudioCtx.resume === 'function') {
+              window.__eltStudentAudioCtx.resume().catch(() => {});
+            }
+            if (typeof unlockAllP2PRemoteAudio === 'function') {
+              try { unlockAllP2PRemoteAudio(); } catch (e) {}
+            }
+            const rtOk = (typeof sbClient !== 'undefined' && sbClient && sbClient.realtime && typeof sbClient.realtime.isConnected === 'function')
+              ? sbClient.realtime.isConnected()
+              : true;
+            if (!myChannel || myChannel.state !== 'joined' || !rtOk) {
+              forceCleanSupabaseChannelReconnect('deferred-wake-check-socket-down');
+              return;
+            }
+            const peerIds = Object.keys(webrtcPeers);
+            const hasHealthyPeer = peerIds.some(pid => {
+              const p = webrtcPeers[pid];
+              return p && p.pc && (p.pc.connectionState === 'connected' || p.pc.iceConnectionState === 'connected' || p.pc.iceConnectionState === 'completed');
+            });
+            if (!hasHealthyPeer) {
+              console.warn('[ELT Live] Chequeo diferido (2.5s): sin peer P2P conectado tras despertar; limpiando peers estancados y re-anunciando...');
+              closeStudentP2PPeersForReconnect(true);
+              if (typeof announceWebRTCPresence === 'function') {
+                announceWebRTCPresence().catch(() => {});
+              }
+            }
+          }, 2500);
         }
       } catch (err) {
         console.warn('[ELT Live] Error en verifyAndRestoreStudentConnection:', err);
       } finally {
-        setTimeout(() => { isRestoringConnection = false; }, 2000);
+        setTimeout(() => { isRestoringConnection = false; }, 1500);
       }
     }
 
@@ -16804,11 +16900,15 @@ window.setVideoStripMinimized = function(minimized) {
     }
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'hidden') {
+        lastStudentHiddenAt = Date.now();
+      } else if (document.visibilityState === 'visible') {
+        const hiddenDurationMs = lastStudentHiddenAt ? (Date.now() - lastStudentHiddenAt) : 0;
+        lastStudentHiddenAt = 0;
         if (isAdmittedToClass) {
           requestStudentScreenWakeLock();
         }
-        verifyAndRestoreStudentConnection();
+        verifyAndRestoreStudentConnection({ hiddenDurationMs, source: 'visibilitychange' });
       }
     });
 

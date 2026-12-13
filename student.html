@@ -13323,9 +13323,15 @@
           liveMicTrack.enabled = Boolean(webrtcAudioEnabled);
           if (liveMicTrack._rawTrack) liveMicTrack._rawTrack.enabled = Boolean(webrtcAudioEnabled);
         }
+        const hadAudioTrack = Boolean(peerObj.audioSender && peerObj.audioSender.track && peerObj.audioSender.track.readyState === 'live');
+        let firstAudioAttach = false;
         if (peerObj.audioSender) {
           if (liveMicTrack && peerObj.audioSender.track !== liveMicTrack) {
             try { await peerObj.audioSender.replaceTrack(liveMicTrack); } catch (e) {}
+            if (!hadAudioTrack) {
+              firstAudioAttach = true;
+              needsRenegotiation = true;
+            }
           }
         } else if (liveMicTrack) {
           try {
@@ -13333,8 +13339,13 @@
             if (existingAudioTr && existingAudioTr.sender) {
               peerObj.audioSender = existingAudioTr.sender;
               await peerObj.audioSender.replaceTrack(liveMicTrack);
+              if (!hadAudioTrack) {
+                firstAudioAttach = true;
+                needsRenegotiation = true;
+              }
             } else {
               peerObj.audioSender = peerObj.pc.addTrack(liveMicTrack, p2pLocalStream);
+              firstAudioAttach = true;
               needsRenegotiation = true;
             }
           } catch (e) {}
@@ -13352,8 +13363,8 @@
           } catch (e) {}
         }
 
-        // Disparar renegociación SDP solo si cambió la estructura de transceivers o falta descripción remota
-        if (needsRenegotiation && !muteOnly && (peerObj.role === 'host' || webrtcPeerId < remotePeerId)) {
+        // Disparar renegociación SDP si cambió la estructura de transceivers, falta descripción remota o es el primer enlace null -> liveMicTrack
+        if (needsRenegotiation && (!muteOnly || firstAudioAttach) && (peerObj.role === 'host' || webrtcPeerId < remotePeerId)) {
           await createAndSendP2POffer(remotePeerId, peerObj.name, peerObj.role);
         }
       }
@@ -13988,13 +13999,22 @@
               : Promise.resolve();
             sinkPromise.finally(() => {
               const playPromise = p2pAudioEl.play();
-              if (playPromise && typeof playPromise.catch === 'function') {
-                playPromise.catch(err => {
+              if (playPromise && typeof playPromise.then === 'function') {
+                playPromise.then(() => {
+                  if (typeof hideStudentAudioUnlockBanner === 'function') hideStudentAudioUnlockBanner();
+                }).catch(err => {
                   if (err && err.name !== 'AbortError') {
                     console.warn('[P2P Student Audio] play() bloqueado por autoplay; reintentando en el próximo gesto del usuario:', err.name || err);
+                    if (err && err.name === 'NotAllowedError' && typeof showStudentAudioUnlockBanner === 'function') {
+                      showStudentAudioUnlockBanner();
+                    }
                     const retryPlay = () => {
                       const p = typeof applyAudioOutputDevice === 'function' ? Promise.resolve(applyAudioOutputDevice(p2pAudioEl)) : Promise.resolve();
-                      p.finally(() => { p2pAudioEl.play().catch(() => {}); });
+                      p.finally(() => {
+                        p2pAudioEl.play().then(() => {
+                          if (typeof hideStudentAudioUnlockBanner === 'function') hideStudentAudioUnlockBanner();
+                        }).catch(() => {});
+                      });
                     };
                     ['pointerdown', 'click', 'keydown', 'touchstart'].forEach(ev => {
                       document.addEventListener(ev, retryPlay, { once: true, passive: true });
@@ -14783,6 +14803,35 @@
 
     
     // Desbloqueo forzado de audio remoto WebRTC en dispositivos móviles (Chrome / Safari / Firefox Android)
+    function showStudentAudioUnlockBanner() {
+      try {
+        let banner = document.getElementById('eltAudioUnlockBanner');
+        if (!banner) {
+          banner = document.createElement('button');
+          banner.id = 'eltAudioUnlockBanner';
+          banner.type = 'button';
+          banner.className = 'fixed top-14 left-1/2 -translate-x-1/2 z-[9999] bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-xs sm:text-sm px-4 py-2.5 rounded-full shadow-2xl border-2 border-emerald-300 flex items-center gap-2 animate-bounce cursor-pointer';
+          banner.innerHTML = '<span>🔊</span><span>Toca aquí para activar el sonido del profesor</span>';
+          banner.addEventListener('click', () => {
+            unlockAllP2PRemoteAudio();
+            if (window.__eltStudentAudioCtx && window.__eltStudentAudioCtx.state === 'suspended' && typeof window.__eltStudentAudioCtx.resume === 'function') {
+              window.__eltStudentAudioCtx.resume().catch(() => {});
+            }
+            hideStudentAudioUnlockBanner();
+          });
+          document.body.appendChild(banner);
+        }
+        banner.classList.remove('hidden');
+      } catch (e) {}
+    }
+
+    function hideStudentAudioUnlockBanner() {
+      try {
+        const banner = document.getElementById('eltAudioUnlockBanner');
+        if (banner) banner.remove();
+      } catch (e) {}
+    }
+
     function unlockAllP2PRemoteAudio() {
       try {
         const audioEls = document.querySelectorAll('audio[data-p2p-peer], audio[data-livekit-participant]');
@@ -14790,7 +14839,10 @@
           el.muted = false;
           el.volume = 1.0;
           if (typeof applyAudioOutputDevice === 'function') applyAudioOutputDevice(el);
-          el.play().catch(() => {});
+          const p = el.play();
+          if (p && typeof p.then === 'function') {
+            p.then(() => hideStudentAudioUnlockBanner()).catch(() => {});
+          }
         });
         const remoteVideos = document.querySelectorAll('#webrtcRemoteCards video, #webrtcVideoStrip video:not(#webrtcLocalVideo)');
         remoteVideos.forEach(v => {
@@ -15043,7 +15095,8 @@
         }
 
         if (currentVideoMode === 'p2p') {
-          const pc = getOrCreateP2PPeerConnection(fromId, remoteName, remoteRole);
+          const expectingIncomingOffer = (remoteRole === 'host') || (webrtcPeerId >= fromId);
+          const pc = getOrCreateP2PPeerConnection(fromId, remoteName, remoteRole, { forIncomingOffer: expectingIncomingOffer });
           if (webrtcPeers[fromId]) {
             webrtcPeers[fromId].audioEnabled = Boolean(payload.audioEnabled ?? payload.audio);
             webrtcPeers[fromId].videoEnabled = Boolean(payload.videoEnabled ?? payload.video);
@@ -15102,7 +15155,8 @@
         }
 
         if (currentVideoMode === 'p2p') {
-          const pc = getOrCreateP2PPeerConnection(fromId, remoteName, remoteRole);
+          const expectingIncomingOffer = (remoteRole === 'host') || (webrtcPeerId >= fromId);
+          const pc = getOrCreateP2PPeerConnection(fromId, remoteName, remoteRole, { forIncomingOffer: expectingIncomingOffer });
           if (webrtcPeers[fromId]) {
             webrtcPeers[fromId].audioEnabled = Boolean(payload.audioEnabled ?? payload.audio);
             webrtcPeers[fromId].videoEnabled = Boolean(payload.videoEnabled ?? payload.video);

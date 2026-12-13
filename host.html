@@ -13542,9 +13542,15 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           }
         }
 
+        const hadAudioTrack = Boolean(peerObj.audioSender && peerObj.audioSender.track && peerObj.audioSender.track.readyState === 'live');
+        let firstAudioAttach = false;
         if (peerObj.audioSender) {
           if (liveAudio && peerObj.audioSender.track !== liveAudio) {
             try { await peerObj.audioSender.replaceTrack(liveAudio); } catch (e) {}
+            if (!hadAudioTrack) {
+              firstAudioAttach = true;
+              needsRenegotiation = true;
+            }
           }
         } else if (liveAudio) {
           try {
@@ -13552,15 +13558,20 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
             if (existingAudioTr && existingAudioTr.sender) {
               peerObj.audioSender = existingAudioTr.sender;
               await peerObj.audioSender.replaceTrack(liveAudio);
+              if (!hadAudioTrack) {
+                firstAudioAttach = true;
+                needsRenegotiation = true;
+              }
             } else {
               peerObj.audioSender = pc.addTrack(liveAudio, p2pLocalStream);
+              firstAudioAttach = true;
               needsRenegotiation = true;
             }
           } catch (e) {}
         }
 
-        // Disparar renegociación SDP solo si cambió la estructura de transceivers o falta descripción remota
-        if (needsRenegotiation && !muteOnly) {
+        // Disparar renegociación SDP si cambió la estructura de transceivers, falta descripción remota o es el primer enlace null -> liveAudio
+        if (needsRenegotiation && (!muteOnly || firstAudioAttach)) {
           try {
             await createAndSendP2POffer(remotePeerId, peerObj.name);
           } catch (e) {}
@@ -13658,21 +13669,27 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         }
       }
 
+      const initReplacePromises = [];
       if (isSharingScreen && screenStream) {
-        const sVideo = screenStream.getVideoTracks()[0];
+        const sVideo = screenStream.getVideoTracks().find(t => t.readyState === 'live') || screenStream.getVideoTracks()[0];
         if (sVideo && webrtcPeers[remotePeerId].videoSender) {
-          webrtcPeers[remotePeerId].videoSender.replaceTrack(sVideo).catch(() => {});
+          initReplacePromises.push(webrtcPeers[remotePeerId].videoSender.replaceTrack(sVideo).catch(() => {}));
         }
       } else if (p2pLocalStream) {
-        const vTrack = p2pLocalStream.getVideoTracks()[0];
-        const aTrack = p2pLocalStream.getAudioTracks()[0];
+        const vTrack = p2pLocalStream.getVideoTracks().find(t => t.readyState === 'live') || p2pLocalStream.getVideoTracks()[0];
+        const aTrack = p2pLocalStream.getAudioTracks().find(t => t.readyState === 'live') || p2pLocalStream.getAudioTracks()[0];
         if (vTrack && webrtcPeers[remotePeerId].videoSender) {
-          webrtcPeers[remotePeerId].videoSender.replaceTrack(vTrack).catch(() => {});
+          initReplacePromises.push(webrtcPeers[remotePeerId].videoSender.replaceTrack(vTrack).catch(() => {}));
         }
         if (aTrack && webrtcPeers[remotePeerId].audioSender) {
-          webrtcPeers[remotePeerId].audioSender.replaceTrack(aTrack).catch(() => {});
+          aTrack.enabled = Boolean(webrtcAudioEnabled);
+          if (aTrack._rawTrack) aTrack._rawTrack.enabled = Boolean(webrtcAudioEnabled);
+          initReplacePromises.push(webrtcPeers[remotePeerId].audioSender.replaceTrack(aTrack).catch(() => {}));
         }
       }
+      webrtcPeers[remotePeerId]._initialTrackAttachPromise = initReplacePromises.length > 0
+        ? Promise.all(initReplacePromises)
+        : Promise.resolve();
 
       pc.onicecandidate = (evt) => {
         if (evt.candidate && roomChannel && currentVideoMode === 'p2p') {
@@ -14072,6 +14089,18 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       peerObj.pendingOffer = false;
       peerObj.isNegotiating = true;
       try {
+        if (peerObj._initialTrackAttachPromise) {
+          try { await peerObj._initialTrackAttachPromise; } catch (e) {}
+        }
+        // Asegurar pista de audio live adjunta antes de createOffer() para que el SDP anuncie ssrc/msid
+        if (p2pLocalStream && peerObj.audioSender) {
+          const liveAudio = p2pLocalStream.getAudioTracks().find(t => t.readyState === 'live') || null;
+          if (liveAudio && peerObj.audioSender.track !== liveAudio) {
+            liveAudio.enabled = Boolean(webrtcAudioEnabled);
+            if (liveAudio._rawTrack) liveAudio._rawTrack.enabled = Boolean(webrtcAudioEnabled);
+            try { await peerObj.audioSender.replaceTrack(liveAudio); } catch (e) {}
+          }
+        }
         const offer = await pc.createOffer(offerOptions || {});
         if (pc.signalingState !== 'stable') {
           peerObj.pendingOffer = true;
@@ -18666,6 +18695,7 @@ btnMinimizeVideoStrip?.addEventListener('click', (e) => {
           await setLiveKitMicrophoneWithDF3(livekitRoom, true);
         } catch (e) {}
       } else if (currentVideoMode === 'p2p') {
+        webrtcAudioEnabled = true;
         if (!p2pLocalStream) {
           await ensureP2PLocalStream(true, webrtcVideoEnabled);
         }
@@ -18675,7 +18705,7 @@ btnMinimizeVideoStrip?.addEventListener('click', (e) => {
             if (t._rawTrack) t._rawTrack.enabled = true;
           });
         }
-        if (typeof syncP2PTracksToAllPeers === 'function') await syncP2PTracksToAllPeers();
+        if (typeof syncP2PTracksToAllPeers === 'function') await syncP2PTracksToAllPeers({ muteOnly: true });
       }
       webrtcAudioEnabled = true;
       updateLocalMediaButtonsUI();
@@ -18686,6 +18716,7 @@ btnMinimizeVideoStrip?.addEventListener('click', (e) => {
     function deactivateHostPushToTalk() {
       if (!isHostPushToTalkActive) return;
       isHostPushToTalkActive = false;
+      webrtcAudioEnabled = false;
       if (currentVideoMode === 'livekit' && livekitRoom) {
         try {
           setLiveKitMicrophoneWithDF3(livekitRoom, false);
@@ -18697,9 +18728,8 @@ btnMinimizeVideoStrip?.addEventListener('click', (e) => {
             if (t._rawTrack) t._rawTrack.enabled = false;
           });
         }
-        if (typeof syncP2PTracksToAllPeers === 'function') syncP2PTracksToAllPeers();
+        if (typeof syncP2PTracksToAllPeers === 'function') syncP2PTracksToAllPeers({ muteOnly: true });
       }
-      webrtcAudioEnabled = false;
       setHostPushToTalkVisualState(false);
       updateLocalMediaButtonsUI();
       broadcastWebRTCMediaState(); try { syncElectronFloatingShareState(); } catch (e) {}

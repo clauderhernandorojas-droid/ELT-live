@@ -13281,56 +13281,79 @@
       }
     }
 
-    async function syncP2PTracksToAllPeers() {
+    async function syncP2PTracksToAllPeers(opts = {}) {
       if (currentVideoMode !== 'p2p') return;
+      const muteOnly = Boolean(opts && opts.muteOnly);
+      const forceRenegotiate = Boolean(opts && opts.forceRenegotiate);
       for (const remotePeerId of Object.keys(webrtcPeers)) {
         const peerObj = webrtcPeers[remotePeerId];
         if (!peerObj || !peerObj.pc) continue;
 
+        let needsRenegotiation = forceRenegotiate || !peerObj.pc.currentRemoteDescription;
         const currentTrack = isSharingScreen && screenStream
           ? screenStream.getVideoTracks()[0]
           : (webrtcVideoEnabled && p2pLocalStream ? p2pLocalStream.getVideoTracks().find(t => t.readyState === 'live') || null : null);
 
-        if (peerObj.videoSender) {
-          try { await peerObj.videoSender.replaceTrack(currentTrack || null); } catch (e) {}
-          applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
-        } else if (currentTrack) {
-          try {
-            const existingVideoTr = peerObj.pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'video') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'video'));
-            if (existingVideoTr && existingVideoTr.sender) {
-              peerObj.videoSender = existingVideoTr.sender;
-              await peerObj.videoSender.replaceTrack(currentTrack);
-            } else {
-              peerObj.videoSender = peerObj.pc.addTrack(currentTrack, p2pLocalStream);
+        if (!muteOnly) {
+          if (peerObj.videoSender) {
+            if (peerObj.videoSender.track !== (currentTrack || null)) {
+              try { await peerObj.videoSender.replaceTrack(currentTrack || null); } catch (e) {}
             }
             applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
-          } catch (e) {}
+          } else if (currentTrack) {
+            try {
+              const existingVideoTr = peerObj.pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'video') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'video'));
+              if (existingVideoTr && existingVideoTr.sender) {
+                peerObj.videoSender = existingVideoTr.sender;
+                await peerObj.videoSender.replaceTrack(currentTrack);
+              } else {
+                peerObj.videoSender = peerObj.pc.addTrack(currentTrack, p2pLocalStream);
+                needsRenegotiation = true;
+              }
+              applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
+            } catch (e) {}
+          }
         }
 
-        const micTrack = (webrtcAudioEnabled && p2pLocalStream) ? p2pLocalStream.getAudioTracks().find(t => t.readyState === 'live') || null : null;
+        // Mantener siempre el track de audio 'live' vinculado al sender (sin replaceTrack(null) al mutear)
+        const liveMicTrack = p2pLocalStream
+          ? (p2pLocalStream.getAudioTracks().find(t => t.readyState === 'live') || p2pLocalStream.getAudioTracks()[0] || null)
+          : null;
+        if (liveMicTrack) {
+          liveMicTrack.enabled = Boolean(webrtcAudioEnabled);
+          if (liveMicTrack._rawTrack) liveMicTrack._rawTrack.enabled = Boolean(webrtcAudioEnabled);
+        }
         if (peerObj.audioSender) {
-          try { await peerObj.audioSender.replaceTrack(micTrack || null); } catch (e) {}
-        } else if (micTrack) {
+          if (liveMicTrack && peerObj.audioSender.track !== liveMicTrack) {
+            try { await peerObj.audioSender.replaceTrack(liveMicTrack); } catch (e) {}
+          }
+        } else if (liveMicTrack) {
           try {
             const existingAudioTr = peerObj.pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'audio') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'));
             if (existingAudioTr && existingAudioTr.sender) {
               peerObj.audioSender = existingAudioTr.sender;
-              await peerObj.audioSender.replaceTrack(micTrack);
+              await peerObj.audioSender.replaceTrack(liveMicTrack);
             } else {
-              peerObj.audioSender = peerObj.pc.addTrack(micTrack, p2pLocalStream);
+              peerObj.audioSender = peerObj.pc.addTrack(liveMicTrack, p2pLocalStream);
+              needsRenegotiation = true;
             }
           } catch (e) {}
         }
 
         // Asegurar transceivers en sendrecv
-        try {
-          peerObj.pc.getTransceivers().forEach(tr => {
-            if (tr.direction !== 'sendrecv') tr.direction = 'sendrecv';
-          });
-        } catch (e) {}
+        if (!muteOnly) {
+          try {
+            peerObj.pc.getTransceivers().forEach(tr => {
+              if (tr.direction !== 'sendrecv') {
+                tr.direction = 'sendrecv';
+                needsRenegotiation = true;
+              }
+            });
+          } catch (e) {}
+        }
 
-        // Disparar renegociación SDP hacia el par remoto para que reciba la pista de inmediato
-        if (peerObj.role === 'host' || webrtcPeerId < remotePeerId) {
+        // Disparar renegociación SDP solo si cambió la estructura de transceivers o falta descripción remota
+        if (needsRenegotiation && !muteOnly && (peerObj.role === 'host' || webrtcPeerId < remotePeerId)) {
           await createAndSendP2POffer(remotePeerId, peerObj.name, peerObj.role);
         }
       }
@@ -14289,7 +14312,7 @@
               if (t._rawTrack) t._rawTrack.enabled = webrtcAudioEnabled;
             });
           }
-          await syncP2PTracksToAllPeers();
+          await syncP2PTracksToAllPeers({ muteOnly: true });
         } catch (errAudio) {
           console.error('[P2P] Error en toggleLocalAudio:', errAudio);
         }
@@ -15349,6 +15372,13 @@
             entry.videoEnabled = Boolean(payload.videoEnabled);
             if (entry.videoEl) entry.videoEl.classList.toggle('hidden', !entry.videoEnabled);
             if (entry.placeholderEl) entry.placeholderEl.classList.toggle('hidden', entry.videoEnabled);
+          }
+          if (payload.audioEnabled === true) {
+            updateStudentRemotePeerCardMedia(remoteId);
+            document.querySelectorAll(`audio[data-p2p-peer="${remoteId}"]`).forEach(el => {
+              el.muted = false;
+              el.play().catch(() => {});
+            });
           }
         }
       });

@@ -13498,56 +13498,73 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       }
     }
 
-    async function syncP2PTracksToAllPeers() {
+    async function syncP2PTracksToAllPeers(opts = {}) {
       if (currentVideoMode !== 'p2p') return;
+      const muteOnly = Boolean(opts && opts.muteOnly);
+      const forceRenegotiate = Boolean(opts && opts.forceRenegotiate);
       for (const remotePeerId of Object.keys(webrtcPeers)) {
         const peerObj = webrtcPeers[remotePeerId];
         if (!peerObj || !peerObj.pc || !p2pLocalStream) continue;
 
         const pc = peerObj.pc;
+        let needsRenegotiation = forceRenegotiate || !pc.currentRemoteDescription;
         const videoTracks = p2pLocalStream.getVideoTracks();
         const audioTracks = p2pLocalStream.getAudioTracks();
         const currentVideo = isSharingScreen && screenStream
           ? screenStream.getVideoTracks()[0]
           : (webrtcVideoEnabled ? (videoTracks.find(t => t.readyState === 'live') || videoTracks[0] || null) : null);
-        const currentAudio = webrtcAudioEnabled
-          ? (audioTracks.find(t => t.readyState === 'live') || audioTracks[0] || null)
-          : null;
+        // Mantener siempre el track de audio 'live' vinculado al sender (sin replaceTrack(null) al mutear);
+        // el silencio se controla con track.enabled para no cortar RTP ni provocar glare/renegociación.
+        const liveAudio = audioTracks.find(t => t.readyState === 'live') || audioTracks[0] || null;
+        if (liveAudio) {
+          liveAudio.enabled = Boolean(webrtcAudioEnabled);
+          if (liveAudio._rawTrack) liveAudio._rawTrack.enabled = Boolean(webrtcAudioEnabled);
+        }
 
-        if (peerObj.videoSender) {
-          try { await peerObj.videoSender.replaceTrack(currentVideo || null); } catch (e) {}
-          applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
-        } else if (currentVideo) {
-          try {
-            const existingVideoTr = pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'video') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'video'));
-            if (existingVideoTr && existingVideoTr.sender) {
-              peerObj.videoSender = existingVideoTr.sender;
-              await peerObj.videoSender.replaceTrack(currentVideo);
-            } else {
-              peerObj.videoSender = pc.addTrack(currentVideo, p2pLocalStream);
+        if (!muteOnly) {
+          if (peerObj.videoSender) {
+            if (peerObj.videoSender.track !== (currentVideo || null)) {
+              try { await peerObj.videoSender.replaceTrack(currentVideo || null); } catch (e) {}
             }
             applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
-          } catch (e) {}
+          } else if (currentVideo) {
+            try {
+              const existingVideoTr = pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'video') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'video'));
+              if (existingVideoTr && existingVideoTr.sender) {
+                peerObj.videoSender = existingVideoTr.sender;
+                await peerObj.videoSender.replaceTrack(currentVideo);
+              } else {
+                peerObj.videoSender = pc.addTrack(currentVideo, p2pLocalStream);
+                needsRenegotiation = true;
+              }
+              applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
+            } catch (e) {}
+          }
         }
 
         if (peerObj.audioSender) {
-          try { await peerObj.audioSender.replaceTrack(currentAudio || null); } catch (e) {}
-        } else if (currentAudio) {
+          if (liveAudio && peerObj.audioSender.track !== liveAudio) {
+            try { await peerObj.audioSender.replaceTrack(liveAudio); } catch (e) {}
+          }
+        } else if (liveAudio) {
           try {
             const existingAudioTr = pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'audio') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'));
             if (existingAudioTr && existingAudioTr.sender) {
               peerObj.audioSender = existingAudioTr.sender;
-              await peerObj.audioSender.replaceTrack(currentAudio);
+              await peerObj.audioSender.replaceTrack(liveAudio);
             } else {
-              peerObj.audioSender = pc.addTrack(currentAudio, p2pLocalStream);
+              peerObj.audioSender = pc.addTrack(liveAudio, p2pLocalStream);
+              needsRenegotiation = true;
             }
           } catch (e) {}
         }
 
-        // Disparar renegociación SDP hacia el par remoto para que reciba la pista de inmediato
-        try {
-          await createAndSendP2POffer(remotePeerId, peerObj.name);
-        } catch (e) {}
+        // Disparar renegociación SDP solo si cambió la estructura de transceivers o falta descripción remota
+        if (needsRenegotiation && !muteOnly) {
+          try {
+            await createAndSendP2POffer(remotePeerId, peerObj.name);
+          } catch (e) {}
+        }
       }
     }
 
@@ -14416,7 +14433,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
               if (t._rawTrack) t._rawTrack.enabled = webrtcAudioEnabled;
             });
           }
-          await syncP2PTracksToAllPeers();
+          await syncP2PTracksToAllPeers({ muteOnly: true });
         } catch (errAudio) {
           console.warn('[P2P] Error en toggleLocalAudio Host:', errAudio);
         }
@@ -15474,6 +15491,12 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           if (payload.audioEnabled !== undefined) webrtcPeers[remoteId].audioEnabled = Boolean(payload.audioEnabled);
           if (payload.videoEnabled !== undefined) webrtcPeers[remoteId].videoEnabled = Boolean(payload.videoEnabled);
           updateRemotePeerCardMedia(remoteId);
+          if (payload.audioEnabled === true) {
+            document.querySelectorAll(`audio[data-p2p-peer="${remoteId}"]`).forEach(el => {
+              el.muted = false;
+              el.play().catch(() => {});
+            });
+          }
         }
       });
 

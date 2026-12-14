@@ -12978,6 +12978,32 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         outTrack._eltDf3Processed = true;
         outTrack._rawTrack = rawTrack;
         outTrack._eltDf3Cleanup = () => teardown(true);
+        outTrack._eltCreatePeerDestination = () => {
+          if (cleaned || !ctx || ctx.state === 'closed') return null;
+          const tapNode = analyserNode || limiterNode || gainNode || sourceNode;
+          if (!tapNode) return null;
+          try {
+            if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+              ctx.resume().catch(() => {});
+            }
+            const peerDest = ctx.createMediaStreamDestination();
+            tapNode.connect(peerDest);
+            const peerTrack = peerDest.stream.getAudioTracks()[0] || null;
+            if (!peerTrack) {
+              try { tapNode.disconnect(peerDest); } catch (e) {}
+              return null;
+            }
+            peerTrack._eltBaseTrackId = outTrack.id;
+            peerTrack._eltPeerDestCleanup = () => {
+              try { tapNode.disconnect(peerDest); } catch (e) {}
+              try { peerDest.disconnect(); } catch (e) {}
+              try { if (peerTrack.readyState === 'live') peerTrack.stop(); } catch (e) {}
+            };
+            return peerTrack;
+          } catch (e) {
+            return null;
+          }
+        };
         const origStop = outTrack.stop.bind(outTrack);
         outTrack.stop = () => {
           teardown(true);
@@ -13170,6 +13196,32 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           processedTrack._eltDf3Processed = true;
           processedTrack._rawTrack = rawTrack;
           processedTrack._eltDf3Cleanup = () => teardownLocal(true);
+          processedTrack._eltCreatePeerDestination = () => {
+            if (cleaned || !ctx || ctx.state === 'closed') return null;
+            const tapNode = analyserNode || limiterNode || gainNode || workletNode || sourceNode;
+            if (!tapNode) return null;
+            try {
+              if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+                ctx.resume().catch(() => {});
+              }
+              const peerDest = ctx.createMediaStreamDestination();
+              tapNode.connect(peerDest);
+              const peerTrack = peerDest.stream.getAudioTracks()[0] || null;
+              if (!peerTrack) {
+                try { tapNode.disconnect(peerDest); } catch (e) {}
+                return null;
+              }
+              peerTrack._eltBaseTrackId = processedTrack.id;
+              peerTrack._eltPeerDestCleanup = () => {
+                try { tapNode.disconnect(peerDest); } catch (e) {}
+                try { peerDest.disconnect(); } catch (e) {}
+                try { if (peerTrack.readyState === 'live') peerTrack.stop(); } catch (e) {}
+              };
+              return peerTrack;
+            } catch (e) {
+              return null;
+            }
+          };
           const origStop = processedTrack.stop.bind(processedTrack);
           processedTrack.stop = () => {
             teardownLocal(true);
@@ -13519,7 +13571,9 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       if (!peerObj) return;
       if (peerObj.clonedAudioTrack) {
         try {
-          if (peerObj.clonedAudioTrack._eltBaseTrackId && typeof peerObj.clonedAudioTrack.stop === 'function') {
+          if (typeof peerObj.clonedAudioTrack._eltPeerDestCleanup === 'function') {
+            peerObj.clonedAudioTrack._eltPeerDestCleanup();
+          } else if (peerObj.clonedAudioTrack._eltBaseTrackId && typeof peerObj.clonedAudioTrack.stop === 'function') {
             peerObj.clonedAudioTrack.stop();
           }
         } catch (e) {}
@@ -13536,6 +13590,20 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       }
       releasePeerClonedAudioTrack(peerObj);
       let trackForPeer = baseAudioTrack;
+      // Para pistas WebAudio (DF3 / MediaStreamAudioDestinationNode): crear un destino dedicado por peer
+      // en lugar de baseAudioTrack.clone(), evitando el bug de silencio en Chromium/Electron.
+      if (typeof baseAudioTrack._eltCreatePeerDestination === 'function') {
+        const dedicatedTrack = baseAudioTrack._eltCreatePeerDestination();
+        if (dedicatedTrack) {
+          dedicatedTrack.enabled = Boolean(webrtcAudioEnabled);
+          peerObj.clonedAudioTrack = dedicatedTrack;
+          peerObj.clonedAudioBaseId = baseAudioTrack.id;
+          return dedicatedTrack;
+        }
+        baseAudioTrack.enabled = Boolean(webrtcAudioEnabled);
+        return baseAudioTrack;
+      }
+      // Para pistas directas de hardware (getUserMedia sin WebAudio): mantener clon independiente por peer
       if (typeof baseAudioTrack.clone === 'function') {
         try {
           const cloned = baseAudioTrack.clone();
@@ -14494,7 +14562,20 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           announceWebRTCPresence();
         }
         if (webrtcAudioEnabled && p2pLocalStream && typeof syncP2PTracksToAllPeers === 'function') {
-          try { await syncP2PTracksToAllPeers(); } catch (e) {}
+          if (Object.keys(webrtcPeers).length > 0) {
+            try { await syncP2PTracksToAllPeers(); } catch (e) {}
+          }
+          // Verificación diferida cuando los estudiantes respondan WEBRTC_JOIN tras volver de LiveKit a P2P
+          setTimeout(() => {
+            if (currentVideoMode !== 'p2p' || !webrtcAudioEnabled || !p2pLocalStream) return;
+            const hasMissingSenderTrack = Object.keys(webrtcPeers).some(pid => {
+              const p = webrtcPeers[pid];
+              return p && p.pc && (!p.audioSender || !p.audioSender.track || p.audioSender.track.readyState !== 'live');
+            });
+            if (hasMissingSenderTrack) {
+              syncP2PTracksToAllPeers({ muteOnly: true }).catch(() => {});
+            }
+          }, 1200);
         }
       }
       updateLocalMediaButtonsUI();
@@ -15228,6 +15309,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       let lastState = '';
       let loggedFirstPacket = false;
       let loggedFirstVoice = false;
+      let loggedFirstOutPacket = false;
 
       const sampleStats = async () => {
         const curPeer = webrtcPeers[peerId];
@@ -15244,17 +15326,27 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           let bytes = 0;
           let audioLevel = 0;
           let foundAudio = false;
+          let packetsSent = 0;
+          let bytesSent = 0;
+          let foundOutbound = false;
           stats.forEach(report => {
-            if (report && report.type === 'inbound-rtp' && (report.kind === 'audio' || report.mediaType === 'audio')) {
+            if (!report) return;
+            const isAudio = report.kind === 'audio' || report.mediaType === 'audio';
+            if (!isAudio) return;
+            if (report.type === 'inbound-rtp') {
               foundAudio = true;
               packets += Number(report.packetsReceived) || 0;
               bytes += Number(report.bytesReceived) || 0;
               if (typeof report.audioLevel === 'number') {
                 audioLevel = Math.max(audioLevel, report.audioLevel);
               }
+            } else if (report.type === 'outbound-rtp') {
+              foundOutbound = true;
+              packetsSent += Number(report.packetsSent) || 0;
+              bytesSent += Number(report.bytesSent) || 0;
             }
           });
-          if (!foundAudio) return;
+          if (!foundAudio && !foundOutbound) return;
 
           const p2pAudioEl = document.getElementById(`webrtc_audio_${peerId}`);
           const activeSink = (p2pAudioEl && p2pAudioEl.sinkId) ? p2pAudioEl.sinkId : 'default';
@@ -15263,17 +15355,21 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           const iceState = curPeer.pc.iceConnectionState || 'unknown';
           const currentState = packets === 0 ? 'red' : (audioLevel > 0.005 ? 'green' : 'amber');
 
+          if (!loggedFirstOutPacket && packetsSent > 0) {
+            loggedFirstOutPacket = true;
+            console.log(`[P2P Audio Stats] (${elapsedSec}) Primer paquete RTP saliente hacia ${curPeer.name || peerId}:`, { peerId, iceConnectionState: iceState, packetsSent, bytesSent });
+          }
           if (!loggedFirstPacket && packets > 0) {
             loggedFirstPacket = true;
-            console.log(`[P2P Audio Stats] (${elapsedSec}) Primer paquete RTP recibido de ${curPeer.name || peerId}:`, { peerId, iceConnectionState: iceState, packetsReceived: packets, bytesReceived: bytes });
+            console.log(`[P2P Audio Stats] (${elapsedSec}) Primer paquete RTP recibido de ${curPeer.name || peerId}:`, { peerId, iceConnectionState: iceState, packetsReceived: packets, bytesReceived: bytes, packetsSent, bytesSent });
           }
           if (!loggedFirstVoice && audioLevel > 0.005) {
             loggedFirstVoice = true;
-            console.log(`[P2P Audio Stats] (${elapsedSec}) Primera energía vocal real de ${curPeer.name || peerId}:`, { peerId, audioLevelPct: levelPct + '%', sinkId: activeSink, iceConnectionState: iceState, packetsReceived: packets });
+            console.log(`[P2P Audio Stats] (${elapsedSec}) Primera energía vocal real de ${curPeer.name || peerId}:`, { peerId, audioLevelPct: levelPct + '%', sinkId: activeSink, iceConnectionState: iceState, packetsReceived: packets, packetsSent, bytesSent });
           }
           if (currentState !== lastState) {
             const transition = lastState ? `${lastState} -> ${currentState}` : `init -> ${currentState}`;
-            console.log(`[P2P Audio Stats] (${elapsedSec}) Transición ${transition} (${curPeer.name || peerId}):`, { peerId, iceConnectionState: iceState, packetsReceived: packets, audioLevelPct: levelPct + '%', sinkId: activeSink });
+            console.log(`[P2P Audio Stats] (${elapsedSec}) Transición ${transition} (${curPeer.name || peerId}):`, { peerId, iceConnectionState: iceState, packetsReceived: packets, audioLevelPct: levelPct + '%', packetsSent, bytesSent, sinkId: activeSink });
             lastState = currentState;
           }
 
@@ -15282,7 +15378,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
           badge.classList.remove('hidden');
           badge.textContent = `RTP:${packets} ${levelPct}%`;
-          badge.title = `Audio entrante — Paquetes: ${packets}, Bytes: ${bytes}, Nivel: ${levelPct}%, Salida (sinkId): ${activeSink}`;
+          badge.title = `Audio entrante — Paquetes: ${packets}, Bytes: ${bytes}, Nivel: ${levelPct}%, Salida (sinkId): ${activeSink} | Audio saliente Host — Paquetes: ${packetsSent}, Bytes: ${bytesSent}`;
 
           if (currentState === 'red') {
             badge.className = 'absolute top-1 left-1.5 px-1.5 py-0.5 rounded text-[8.5px] font-mono font-bold leading-none bg-rose-950/90 border border-rose-400/70 text-rose-300 z-10 pointer-events-none';

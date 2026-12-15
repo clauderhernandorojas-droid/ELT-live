@@ -12182,7 +12182,7 @@
       const constraints = {
         echoCancellation: true,
         noiseSuppression: nativeNs,
-        autoGainControl: isMobile ? true : false,
+        autoGainControl: true,
         channelCount: 1,
         sampleRate: { ideal: 48000 }
       };
@@ -12222,12 +12222,12 @@
         await track.applyConstraints({
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: false,
+          autoGainControl: true,
           channelCount: 1,
           sampleRate: { ideal: 48000 }
         });
       } catch (e) {
-        try { await track.applyConstraints({ noiseSuppression: true }); } catch (e2) {}
+        try { await track.applyConstraints({ noiseSuppression: true, autoGainControl: true }); } catch (e2) {}
       }
     }
 
@@ -17007,15 +17007,17 @@ window.setVideoStripMinimized = function(minimized) {
             startStudentVideoEngine('livekit');
           }
         } else if (currentVideoMode === 'p2p') {
-          // Si la pantalla estuvo apagada >= 3s, cerrar todos los peers P2P zombis para forzar un enlace fresco;
-          // en pausas breves, cerrar solo los que ya reporten desconexión o fallo.
-          closeStudentP2PPeersForReconnect(!wasLongHidden);
+          const isMobileWake = (typeof isMobileDeviceForAudio === 'function' && isMobileDeviceForAudio()) && wasLongHidden;
+          // Solo en móviles tras bloqueo de pantalla >= 3s cerrar todos los peers P2P zombis;
+          // en laptops/PC (al cambiar de pestaña o ventana), cerrar únicamente los peers realmente caídos/desconectados.
+          closeStudentP2PPeersForReconnect(!isMobileWake);
 
-          // Si el micrófono estaba encendido, verificar que el track local siga vivo o re-capturar tras bloqueo prolongado
+          // Si el micrófono estaba encendido, verificar que el track local siga vivo;
+          // solo forzar re-captura por tiempo oculto en móviles (en laptop/PC solo si el track murió o quedó muted).
           if (webrtcAudioEnabled) {
             const curAudioTrack = p2pLocalStream ? p2pLocalStream.getAudioTracks()[0] : null;
             const rawRef = curAudioTrack && curAudioTrack._rawTrack ? curAudioTrack._rawTrack : curAudioTrack;
-            const micNeedsRecovery = wasLongHidden || !curAudioTrack || curAudioTrack.readyState !== 'live' || curAudioTrack.muted || (rawRef && (rawRef.readyState !== 'live' || rawRef.muted));
+            const micNeedsRecovery = isMobileWake || !curAudioTrack || curAudioTrack.readyState !== 'live' || curAudioTrack.muted || (rawRef && (rawRef.readyState !== 'live' || rawRef.muted));
             if (micNeedsRecovery) {
               console.warn('[P2P Student Audio] Recuperando captura de micrófono tras despertar pantalla...');
               if (typeof recoverStudentP2PMicTrack === 'function') {
@@ -17028,7 +17030,11 @@ window.setVideoStripMinimized = function(minimized) {
             }
           }
 
-          if (typeof announceWebRTCPresence === 'function') {
+          const hasConnectedPeer = Object.keys(webrtcPeers).some(pid => {
+            const p = webrtcPeers[pid];
+            return p && p.pc && (p.pc.connectionState === 'connected' || p.pc.iceConnectionState === 'connected' || p.pc.iceConnectionState === 'completed');
+          });
+          if (typeof announceWebRTCPresence === 'function' && (isMobileWake || !hasConnectedPeer)) {
             let announceResult = 'ok';
             try {
               announceResult = await Promise.race([

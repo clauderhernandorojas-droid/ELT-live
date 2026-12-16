@@ -4934,10 +4934,6 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       Object.keys(waitingRoomStudents).forEach(k => delete waitingRoomStudents[k]);
       renderHostWaitingRoom();
 
-      // Conectar automáticamente al motor de video seleccionado (P2P o LiveKit)
-      if (typeof startHostVideoEngine === 'function') {
-        startHostVideoEngine(currentVideoMode);
-      }
       if (typeof syncHostVideoGalleryMode === 'function') {
         syncHostVideoGalleryMode();
       }
@@ -5235,7 +5231,15 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           }
           if (rawLessonHTML) broadcastDeckToStudents();
           startSlideSyncHeartbeat();
-          if (typeof announceWebRTCPresence === 'function') announceWebRTCPresence();
+          // Inicializar motor de video una vez que el nuevo roomChannel está SUBSCRIBED para que WEBRTC_JOIN salga por el canal activo
+          if (typeof startHostVideoEngine === 'function') {
+            await startHostVideoEngine(currentVideoMode);
+          } else if (typeof announceWebRTCPresence === 'function') {
+            announceWebRTCPresence();
+          }
+          if (typeof syncHostVideoGalleryMode === 'function') {
+            syncHostVideoGalleryMode();
+          }
         }
       });
     }
@@ -14530,8 +14534,26 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         }
         closeAllP2PConnections();
         if (webrtcAudioEnabled) {
-          const hasLiveAudio = p2pLocalStream && p2pLocalStream.getAudioTracks().some(t => t.readyState === 'live');
-          if (!p2pLocalStream || !hasLiveAudio) {
+          if (window.__eltHostAudioCtx && window.__eltHostAudioCtx.state === 'suspended' && typeof window.__eltHostAudioCtx.resume === 'function') {
+            try { await window.__eltHostAudioCtx.resume(); } catch (e) {}
+          }
+          const audioCtxHealthy = !window.__eltHostAudioCtx || window.__eltHostAudioCtx.state === 'running';
+          const existingAudioTracks = p2pLocalStream ? p2pLocalStream.getAudioTracks() : [];
+          const hasHealthyAudio = audioCtxHealthy && existingAudioTracks.some(t => {
+            if (!t || t.readyState !== 'live') return false;
+            if (t._rawTrack && (t._rawTrack.readyState !== 'live' || t._rawTrack.muted)) return false;
+            return true;
+          });
+          if (!p2pLocalStream || !hasHealthyAudio) {
+            if (p2pLocalStream && existingAudioTracks.length > 0) {
+              if (typeof cleanupDeepFilter3Pipeline === 'function') {
+                try { cleanupDeepFilter3Pipeline('p2p'); } catch (e) {}
+              }
+              existingAudioTracks.forEach(oldT => {
+                try { oldT.stop(); } catch (e) {}
+                try { p2pLocalStream.removeTrack(oldT); } catch (e) {}
+              });
+            }
             try {
               const savedMicId = localStorage.getItem('elt_pref_mic_id') || '';
               let micStream = null;
@@ -14554,7 +14576,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
                 originalMicTrack = p2pLocalStream.getAudioTracks().find(t => t.readyState === 'live') || p2pLocalStream.getAudioTracks()[0] || null;
               }
             } catch (micErr) {
-              console.warn('[P2P] No se pudo recrear micrófono al cambiar de LiveKit a P2P:', micErr);
+              console.warn('[P2P] No se pudo recrear micrófono al iniciar/reiniciar P2P:', micErr);
             }
           }
         }
@@ -15329,6 +15351,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           let packetsSent = 0;
           let bytesSent = 0;
           let foundOutbound = false;
+          let hostOutAudioLevel = 0;
           stats.forEach(report => {
             if (!report) return;
             const isAudio = report.kind === 'audio' || report.mediaType === 'audio';
@@ -15344,6 +15367,10 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
               foundOutbound = true;
               packetsSent += Number(report.packetsSent) || 0;
               bytesSent += Number(report.bytesSent) || 0;
+            } else if (report.type === 'media-source') {
+              if (typeof report.audioLevel === 'number') {
+                hostOutAudioLevel = Math.max(hostOutAudioLevel, report.audioLevel);
+              }
             }
           });
           if (!foundAudio && !foundOutbound) return;
@@ -15351,25 +15378,48 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           const p2pAudioEl = document.getElementById(`webrtc_audio_${peerId}`);
           const activeSink = (p2pAudioEl && p2pAudioEl.sinkId) ? p2pAudioEl.sinkId : 'default';
           const levelPct = Math.min(100, Math.round(audioLevel * 100));
+          const hostOutAudioLevelPct = Math.min(100, Math.round(hostOutAudioLevel * 100)) + '%';
+          const senderTrackRef = curPeer.audioSender ? curPeer.audioSender.track : null;
+          const hostSenderTrack = senderTrackRef
+            ? { readyState: senderTrackRef.readyState, muted: senderTrackRef.muted, enabled: senderTrackRef.enabled }
+            : null;
+          const baseAudioRef = p2pLocalStream ? (p2pLocalStream.getAudioTracks().find(t => t.readyState === 'live') || p2pLocalStream.getAudioTracks()[0] || null) : null;
+          const rawTrackRef = baseAudioRef && baseAudioRef._rawTrack ? baseAudioRef._rawTrack : baseAudioRef;
+          const hostRawTrack = rawTrackRef
+            ? { readyState: rawTrackRef.readyState, muted: rawTrackRef.muted, enabled: rawTrackRef.enabled }
+            : null;
+          const hostAudioCtxState = (window.__eltHostAudioCtx && window.__eltHostAudioCtx.state) ? window.__eltHostAudioCtx.state : 'none';
+          const hostLocalRmsPct = typeof window._eltGetVoiceLevel === 'function'
+            ? (Math.min(100, Math.round(window._eltGetVoiceLevel() * 100)) + '%')
+            : 'n/a';
+          const hostOutDiag = {
+            packetsSent,
+            bytesSent,
+            hostOutAudioLevelPct,
+            hostLocalRmsPct,
+            hostAudioCtxState,
+            hostSenderTrack,
+            hostRawTrack
+          };
           const elapsedSec = ((performance.now() - monitorStartedAt) / 1000).toFixed(2) + 's';
           const iceState = curPeer.pc.iceConnectionState || 'unknown';
           const currentState = packets === 0 ? 'red' : (audioLevel > 0.005 ? 'green' : 'amber');
 
           if (!loggedFirstOutPacket && packetsSent > 0) {
             loggedFirstOutPacket = true;
-            console.log(`[P2P Audio Stats] (${elapsedSec}) Primer paquete RTP saliente hacia ${curPeer.name || peerId}:`, { peerId, iceConnectionState: iceState, packetsSent, bytesSent });
+            console.log(`[P2P Audio Stats] (${elapsedSec}) Primer paquete RTP saliente hacia ${curPeer.name || peerId}:`, { peerId, iceConnectionState: iceState, ...hostOutDiag });
           }
           if (!loggedFirstPacket && packets > 0) {
             loggedFirstPacket = true;
-            console.log(`[P2P Audio Stats] (${elapsedSec}) Primer paquete RTP recibido de ${curPeer.name || peerId}:`, { peerId, iceConnectionState: iceState, packetsReceived: packets, bytesReceived: bytes, packetsSent, bytesSent });
+            console.log(`[P2P Audio Stats] (${elapsedSec}) Primer paquete RTP recibido de ${curPeer.name || peerId}:`, { peerId, iceConnectionState: iceState, packetsReceived: packets, bytesReceived: bytes, ...hostOutDiag });
           }
           if (!loggedFirstVoice && audioLevel > 0.005) {
             loggedFirstVoice = true;
-            console.log(`[P2P Audio Stats] (${elapsedSec}) Primera energía vocal real de ${curPeer.name || peerId}:`, { peerId, audioLevelPct: levelPct + '%', sinkId: activeSink, iceConnectionState: iceState, packetsReceived: packets, packetsSent, bytesSent });
+            console.log(`[P2P Audio Stats] (${elapsedSec}) Primera energía vocal real de ${curPeer.name || peerId}:`, { peerId, audioLevelPct: levelPct + '%', sinkId: activeSink, iceConnectionState: iceState, packetsReceived: packets, ...hostOutDiag });
           }
           if (currentState !== lastState) {
             const transition = lastState ? `${lastState} -> ${currentState}` : `init -> ${currentState}`;
-            console.log(`[P2P Audio Stats] (${elapsedSec}) Transición ${transition} (${curPeer.name || peerId}):`, { peerId, iceConnectionState: iceState, packetsReceived: packets, audioLevelPct: levelPct + '%', packetsSent, bytesSent, sinkId: activeSink });
+            console.log(`[P2P Audio Stats] (${elapsedSec}) Transición ${transition} (${curPeer.name || peerId}):`, { peerId, iceConnectionState: iceState, packetsReceived: packets, audioLevelPct: levelPct + '%', sinkId: activeSink, ...hostOutDiag });
             lastState = currentState;
           }
 
@@ -15378,7 +15428,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
 
           badge.classList.remove('hidden');
           badge.textContent = `RTP:${packets} ${levelPct}%`;
-          badge.title = `Audio entrante — Paquetes: ${packets}, Bytes: ${bytes}, Nivel: ${levelPct}%, Salida (sinkId): ${activeSink} | Audio saliente Host — Paquetes: ${packetsSent}, Bytes: ${bytesSent}`;
+          badge.title = `Audio entrante — Paquetes: ${packets}, Bytes: ${bytes}, Nivel: ${levelPct}%, Salida (sinkId): ${activeSink} | Audio saliente Host — Paquetes: ${packetsSent}, Bytes: ${bytesSent}, Nivel salida: ${hostOutAudioLevelPct}, RMS local: ${hostLocalRmsPct}, AudioCtx: ${hostAudioCtxState}`;
 
           if (currentState === 'red') {
             badge.className = 'absolute top-1 left-1.5 px-1.5 py-0.5 rounded text-[8.5px] font-mono font-bold leading-none bg-rose-950/90 border border-rose-400/70 text-rose-300 z-10 pointer-events-none';

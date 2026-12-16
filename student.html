@@ -11021,14 +11021,16 @@
         }
 
         const participantCount = typeof getActiveP2PParticipantsCount === 'function' ? getActiveP2PParticipantsCount() : (Object.keys(webrtcPeers).length + 1);
-        const idealW = participantCount >= 4 ? 320 : (participantCount === 3 ? 480 : 640);
-        const idealH = participantCount >= 4 ? 240 : (participantCount === 3 ? 360 : 480);
+        const isMobileScreen = (typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) <= 768) || /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
+        const idealW = isMobileScreen ? 320 : (participantCount >= 4 ? 640 : (participantCount === 3 ? 960 : 1280));
+        const idealH = isMobileScreen ? 240 : (participantCount >= 4 ? 360 : (participantCount === 3 ? 540 : 720));
+        const idealFps = isMobileScreen ? 15 : (participantCount <= 2 ? 24 : 20);
 
         const newCamStream = await requestCameraStreamWithRetry({
           deviceId: { ideal: deviceId },
           width: { ideal: idealW },
           height: { ideal: idealH },
-          frameRate: { max: 24 }
+          frameRate: { ideal: idealFps, max: idealFps }
         });
 
         const newVideoTrack = newCamStream.getVideoTracks()[0];
@@ -13042,9 +13044,9 @@
       try {
         const participantCount = typeof getActiveP2PParticipantsCount === 'function' ? getActiveP2PParticipantsCount() : (Object.keys(webrtcPeers).length + 1);
         const isMobileScreen = (typeof window !== 'undefined' && Math.min(window.innerWidth, window.innerHeight) <= 768) || /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent);
-        const idealWidth = isMobileScreen ? 320 : (participantCount >= 4 ? 320 : (participantCount === 3 ? 480 : 640));
-        const idealHeight = isMobileScreen ? 240 : (participantCount >= 4 ? 240 : (participantCount === 3 ? 360 : 480));
-        const idealFps = isMobileScreen ? 15 : (participantCount >= 4 ? 15 : (participantCount === 3 ? 20 : 24));
+        const idealWidth = isMobileScreen ? 320 : (participantCount >= 4 ? 640 : (participantCount === 3 ? 960 : 1280));
+        const idealHeight = isMobileScreen ? 240 : (participantCount >= 4 ? 360 : (participantCount === 3 ? 540 : 720));
+        const idealFps = isMobileScreen ? 15 : (participantCount <= 2 ? 24 : 20);
 
         const savedCamId = localStorage.getItem('elt_pref_cam_id') || '';
         const savedMicId = localStorage.getItem('elt_pref_mic_id') || '';
@@ -13281,18 +13283,27 @@
               enc.scaleResolutionDownBy = 1.5;
             });
           } else if (totalParticipants >= 4) {
-            // Perfil de grupo ligero (4 a 8 participantes): 280 kbps, 15 fps
-            try { params.degradationPreference = 'maintain-framerate'; } catch (e) {}
-            params.encodings.forEach(enc => {
-              enc.maxBitrate = 280000; // 280 kbps
-              enc.maxFramerate = 15;
-            });
-          } else {
-            // Perfil estándar (1 a 3 participantes): 600 kbps, 20 fps
+            // Grupo escritorio (4+ participantes): 450 kbps, 20 fps
             try { params.degradationPreference = 'balanced'; } catch (e) {}
             params.encodings.forEach(enc => {
-              enc.maxBitrate = 600000; // 600 kbps
+              enc.maxBitrate = 450000; // 450 kbps
               enc.maxFramerate = 20;
+              delete enc.scaleResolutionDownBy;
+            });
+          } else if (totalParticipants === 3) {
+            // Trío escritorio (1 profesor + 2 estudiantes): 750 kbps, 20 fps
+            try { params.degradationPreference = 'balanced'; } catch (e) {}
+            params.encodings.forEach(enc => {
+              enc.maxBitrate = 750000; // 750 kbps
+              enc.maxFramerate = 20;
+              delete enc.scaleResolutionDownBy;
+            });
+          } else {
+            // 1-a-1 escritorio (<= 2 participantes): 1.1 Mbps, 24 fps, prioridad nitidez
+            try { params.degradationPreference = 'maintain-resolution'; } catch (e) {}
+            params.encodings.forEach(enc => {
+              enc.maxBitrate = 1100000; // 1.1 Mbps
+              enc.maxFramerate = 24;
               delete enc.scaleResolutionDownBy;
             });
           }
@@ -13358,6 +13369,8 @@
         const peerObj = webrtcPeers[remotePeerId];
         if (!peerObj || !peerObj.pc) continue;
 
+        peerObj.sharedStream = peerObj.sharedStream || new MediaStream();
+        const peerSharedStream = peerObj.sharedStream;
         let needsRenegotiation = forceRenegotiate || !peerObj.pc.currentRemoteDescription;
         const currentTrack = isSharingScreen && screenStream
           ? screenStream.getVideoTracks()[0]
@@ -13365,6 +13378,9 @@
 
         if (!muteOnly) {
           if (peerObj.videoSender) {
+            if (typeof peerObj.videoSender.setStreams === 'function') {
+              try { peerObj.videoSender.setStreams(peerSharedStream); } catch (e) {}
+            }
             if (peerObj.videoSender.track !== (currentTrack || null)) {
               try { await peerObj.videoSender.replaceTrack(currentTrack || null); } catch (e) {}
             }
@@ -13374,9 +13390,12 @@
               const existingVideoTr = peerObj.pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'video') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'video'));
               if (existingVideoTr && existingVideoTr.sender) {
                 peerObj.videoSender = existingVideoTr.sender;
+                if (typeof peerObj.videoSender.setStreams === 'function') {
+                  try { peerObj.videoSender.setStreams(peerSharedStream); } catch (e) {}
+                }
                 await peerObj.videoSender.replaceTrack(currentTrack);
               } else {
-                peerObj.videoSender = peerObj.pc.addTrack(currentTrack, p2pLocalStream);
+                peerObj.videoSender = peerObj.pc.addTrack(currentTrack, peerSharedStream);
                 needsRenegotiation = true;
               }
               applyP2PBitrateProfile(peerObj.videoSender, isSharingScreen);
@@ -13396,6 +13415,9 @@
         const peerAudioTrack = liveMicTrack ? getOrCreateStudentPeerClonedAudioTrack(peerObj, liveMicTrack) : null;
         let firstAudioAttach = false;
         if (peerObj.audioSender) {
+          if (typeof peerObj.audioSender.setStreams === 'function') {
+            try { peerObj.audioSender.setStreams(peerSharedStream); } catch (e) {}
+          }
           if (peerAudioTrack && peerObj.audioSender.track !== peerAudioTrack) {
             try { await peerObj.audioSender.replaceTrack(peerAudioTrack); } catch (e) {}
             if (!hadAudioTrack) {
@@ -13408,13 +13430,16 @@
             const existingAudioTr = peerObj.pc.getTransceivers().find(t => (t.sender && t.sender.track && t.sender.track.kind === 'audio') || (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio'));
             if (existingAudioTr && existingAudioTr.sender) {
               peerObj.audioSender = existingAudioTr.sender;
+              if (typeof peerObj.audioSender.setStreams === 'function') {
+                try { peerObj.audioSender.setStreams(peerSharedStream); } catch (e) {}
+              }
               await peerObj.audioSender.replaceTrack(peerAudioTrack);
               if (!hadAudioTrack) {
                 firstAudioAttach = true;
                 needsRenegotiation = true;
               }
             } else {
-              peerObj.audioSender = peerObj.pc.addTrack(peerAudioTrack, new MediaStream([peerAudioTrack]));
+              peerObj.audioSender = peerObj.pc.addTrack(peerAudioTrack, peerSharedStream);
               firstAudioAttach = true;
               needsRenegotiation = true;
             }
@@ -13782,24 +13807,35 @@
         pendingOfferTimer: null,
         pendingIce: existingPendingIce.concat(bufferedEarlyIce),
         lastIceRestartTime: webrtcPeers[remotePeerId].lastIceRestartTime || 0,
-        disconnectTimer: null
+        disconnectTimer: null,
+        sharedStream: new MediaStream()
       });
 
-      // Transceivers sendrecv bidireccionales (omitir pre-creación al crear pc nuevo para responder oferta entrante,
-      // de modo que setRemoteDescription respete exactamente el orden de m-lines de la oferta remota)
+      // Transceivers sendrecv bidireccionales asociados al sharedStream exclusivo de este peer (lip-sync WebRTC)
       if (!forIncomingOffer) {
         try {
+          const peerSharedStream = webrtcPeers[remotePeerId].sharedStream || (webrtcPeers[remotePeerId].sharedStream = new MediaStream());
           if (pc.getTransceivers().length === 0) {
-            const aTr = pc.addTransceiver('audio', { direction: 'sendrecv' });
+            const aTr = pc.addTransceiver('audio', { direction: 'sendrecv', streams: [peerSharedStream] });
             webrtcPeers[remotePeerId].audioSender = aTr.sender;
-            const vTr = pc.addTransceiver('video', { direction: 'sendrecv' });
+            const vTr = pc.addTransceiver('video', { direction: 'sendrecv', streams: [peerSharedStream] });
             webrtcPeers[remotePeerId].videoSender = vTr.sender;
           } else {
             const transceivers = pc.getTransceivers();
             const aTr = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') || transceivers[0];
             const vTr = transceivers.find(t => t.receiver && t.receiver.track && t.receiver.track.kind === 'video') || transceivers[1];
-            if (aTr) webrtcPeers[remotePeerId].audioSender = aTr.sender;
-            if (vTr) webrtcPeers[remotePeerId].videoSender = vTr.sender;
+            if (aTr) {
+              webrtcPeers[remotePeerId].audioSender = aTr.sender;
+              if (aTr.sender && typeof aTr.sender.setStreams === 'function') {
+                try { aTr.sender.setStreams(peerSharedStream); } catch (e) {}
+              }
+            }
+            if (vTr) {
+              webrtcPeers[remotePeerId].videoSender = vTr.sender;
+              if (vTr.sender && typeof vTr.sender.setStreams === 'function') {
+                try { vTr.sender.setStreams(peerSharedStream); } catch (e) {}
+              }
+            }
           }
         } catch (trErr) {
           console.warn('[P2P] Error configurando transceivers en Estudiante:', trErr);
@@ -13867,15 +13903,17 @@
           if (!remoteStream.getTracks().some(existing => existing.id === evt.track.id)) {
             remoteStream.addTrack(evt.track);
           }
+          if (evt.track.kind === 'video' || evt.track.kind === 'audio') {
+            if (evt.receiver) {
+              try {
+                if ('playoutDelayHint' in evt.receiver) evt.receiver.playoutDelayHint = 0.08;
+                if ('jitterBufferTarget' in evt.receiver) evt.receiver.jitterBufferTarget = 80;
+              } catch (jbErr) {}
+            }
+          }
           if (evt.track.kind === 'video') {
             webrtcPeers[remotePeerId].videoEnabled = true;
           } else if (evt.track.kind === 'audio') {
-            if (evt.receiver) {
-              try {
-                if ('playoutDelayHint' in evt.receiver) evt.receiver.playoutDelayHint = 0.06;
-                if ('jitterBufferTarget' in evt.receiver) evt.receiver.jitterBufferTarget = 60;
-              } catch (jbErr) {}
-            }
             console.log('[P2P Audio] Track remoto recibido en Estudiante:', { peerId: remotePeerId, name: webrtcPeers[remotePeerId]?.name, trackId: evt.track.id, readyState: evt.track.readyState, muted: evt.track.muted });
           }
           evt.track.onunmute = () => {
@@ -15366,12 +15404,16 @@
 
           // Asignar o refrescar senders desde los transceivers creados/actualizados por setRemoteDescription
           try {
+            const peerSharedStream = peerObj ? (peerObj.sharedStream || (peerObj.sharedStream = new MediaStream())) : null;
             const transceivers = pc.getTransceivers();
             transceivers.forEach(tr => {
               if (tr.direction === 'recvonly') {
                 try { tr.direction = 'sendrecv'; } catch (e) {}
               }
               if (tr.sender) {
+                if (peerSharedStream && typeof tr.sender.setStreams === 'function') {
+                  try { tr.sender.setStreams(peerSharedStream); } catch (e) {}
+                }
                 if (tr.sender.track && tr.sender.track.kind === 'audio') peerObj.audioSender = tr.sender;
                 else if (tr.sender.track && tr.sender.track.kind === 'video') peerObj.videoSender = tr.sender;
                 else if (tr.receiver && tr.receiver.track) {

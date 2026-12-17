@@ -683,7 +683,7 @@
           </div>
 
           <!-- Banner compacto local cuando el propio Estudiante comparte pantalla (evita espejo infinito) -->
-          <div id="localScreenShareBanner" class="hidden absolute top-2.5 left-1/2 -translate-x-1/2 z-50 bg-emerald-950/95 border border-emerald-400/80 text-emerald-100 text-xs font-semibold px-3.5 py-1.5 rounded-full shadow-2xl flex items-center gap-2.5 backdrop-blur-xs transition-all">
+          <div id="localScreenShareBanner" class="hidden absolute top-14 left-1/2 -translate-x-1/2 z-50 bg-emerald-950/95 border border-emerald-400/80 text-emerald-100 text-xs font-semibold px-3.5 py-1.5 rounded-full shadow-2xl flex items-center gap-2.5 backdrop-blur-xs cursor-move select-none">
             <span class="flex items-center gap-1.5">
               <span class="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
               <span id="localScreenShareBannerText">🖥️ Estás compartiendo tu pantalla</span>
@@ -5893,6 +5893,50 @@
         if (previewBtn) {
           const showingPreview = Boolean(!selectedSourceIsScreen || forceLocalScreenPreview);
           previewBtn.textContent = showingPreview ? '🙈 Ocultar vista previa' : '👁️ Ver vista previa';
+        }
+        if (!banner.__eltDragBound) {
+          banner.__eltDragBound = true;
+          let dragActive = false;
+          let dragPointerId = null;
+          let offsetX = 0;
+          let offsetY = 0;
+          banner.addEventListener('pointerdown', (e) => {
+            if (e.target && e.target.closest && e.target.closest('button, a, input, select')) return;
+            const parent = banner.offsetParent || document.body;
+            const parentRect = parent.getBoundingClientRect();
+            const rect = banner.getBoundingClientRect();
+            banner.classList.remove('-translate-x-1/2');
+            banner.style.left = (rect.left - parentRect.left) + 'px';
+            banner.style.top = (rect.top - parentRect.top) + 'px';
+            banner.style.transform = 'none';
+            offsetX = e.clientX - rect.left;
+            offsetY = e.clientY - rect.top;
+            dragActive = true;
+            dragPointerId = e.pointerId;
+            try { banner.setPointerCapture(e.pointerId); } catch (err) {}
+            e.preventDefault();
+          });
+          banner.addEventListener('pointermove', (e) => {
+            if (!dragActive || (dragPointerId !== null && e.pointerId !== dragPointerId)) return;
+            const parent = banner.offsetParent || document.body;
+            const parentRect = parent.getBoundingClientRect();
+            const maxLeft = Math.max(8, parentRect.width - banner.offsetWidth - 8);
+            const maxTop = Math.max(8, parentRect.height - banner.offsetHeight - 8);
+            const nextLeft = Math.min(maxLeft, Math.max(8, e.clientX - parentRect.left - offsetX));
+            const nextTop = Math.min(maxTop, Math.max(8, e.clientY - parentRect.top - offsetY));
+            banner.style.left = nextLeft + 'px';
+            banner.style.top = nextTop + 'px';
+          });
+          const stopDrag = () => {
+            if (!dragActive) return;
+            dragActive = false;
+            if (dragPointerId !== null) {
+              try { banner.releasePointerCapture(dragPointerId); } catch (err) {}
+            }
+            dragPointerId = null;
+          };
+          banner.addEventListener('pointerup', stopDrag);
+          banner.addEventListener('pointercancel', stopDrag);
         }
       } else {
         banner.classList.add('hidden');
@@ -14299,24 +14343,35 @@
         stageVideo.srcObject = null;
       }
 
+      let needsScreenRenegotiation = false;
       for (const remotePeerId of Object.keys(webrtcPeers)) {
         const peerObj = webrtcPeers[remotePeerId];
         if (!peerObj) continue;
+        const hadVideoTrack = Boolean(peerObj.videoSender && peerObj.videoSender.track);
         if (peerObj.videoSender) {
           try { await peerObj.videoSender.replaceTrack(screenVideoTrack); } catch (e) {}
+          if (!hadVideoTrack) {
+            needsScreenRenegotiation = true;
+          }
+        } else {
+          needsScreenRenegotiation = true;
         }
         if (screenAudioTrack && peerObj.pc) {
           if (peerObj.screenAudioSender) {
             try { await peerObj.screenAudioSender.replaceTrack(screenAudioTrack); } catch (e) {}
           } else {
             try { peerObj.screenAudioSender = peerObj.pc.addTrack(screenAudioTrack, screenStream); } catch (e) {}
+            needsScreenRenegotiation = true;
           }
         }
       }
       try { await refreshAllP2PBitrateProfiles(); } catch (e) {}
 
       if (typeof syncP2PTracksToAllPeers === 'function') {
-        try { await syncP2PTracksToAllPeers(); } catch (e) {}
+        if (needsScreenRenegotiation) {
+          console.log('[P2P Screen] Renegociando video saliente hacia Host...');
+        }
+        try { await syncP2PTracksToAllPeers(needsScreenRenegotiation ? { forceRenegotiate: true } : undefined); } catch (e) {}
       }
 
       updateLocalMediaUI();

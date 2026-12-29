@@ -13640,14 +13640,14 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       const forceRenegotiate = Boolean(opts && opts.forceRenegotiate);
       for (const remotePeerId of Object.keys(webrtcPeers)) {
         const peerObj = webrtcPeers[remotePeerId];
-        if (!peerObj || !peerObj.pc || !p2pLocalStream) continue;
+        if (!peerObj || !peerObj.pc) continue;
 
         const pc = peerObj.pc;
         peerObj.sharedStream = peerObj.sharedStream || new MediaStream();
         const peerSharedStream = peerObj.sharedStream;
         let needsRenegotiation = forceRenegotiate || !pc.currentRemoteDescription;
-        const videoTracks = p2pLocalStream.getVideoTracks();
-        const audioTracks = p2pLocalStream.getAudioTracks();
+        const videoTracks = p2pLocalStream ? p2pLocalStream.getVideoTracks() : [];
+        const audioTracks = p2pLocalStream ? p2pLocalStream.getAudioTracks() : [];
         const currentVideo = isSharingScreen && screenStream
           ? screenStream.getVideoTracks()[0]
           : (webrtcVideoEnabled ? (videoTracks.find(t => t.readyState === 'live') || videoTracks[0] || null) : null);
@@ -13725,7 +13725,9 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         if (needsRenegotiation && (!muteOnly || firstAudioAttach)) {
           try {
             await createAndSendP2POffer(remotePeerId, peerObj.name);
-          } catch (e) {}
+          } catch (e) {
+            console.warn('[P2P Offer] Error disparando renegociación:', e);
+          }
         }
       }
     }
@@ -14261,11 +14263,18 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
     }
 
     async function createAndSendP2POffer(remotePeerId, remoteName, offerOptions) {
-      if (!roomChannel || currentVideoMode !== 'p2p') return;
+      if (!roomChannel || currentVideoMode !== 'p2p') {
+        console.warn('[P2P Offer] Omitiendo oferta hacia', remotePeerId, { hasRoomChannel: Boolean(roomChannel), currentVideoMode });
+        return;
+      }
       const pc = getOrCreateP2PPeerConnection(remotePeerId, remoteName);
       const peerObj = webrtcPeers[remotePeerId];
-      if (!pc || !peerObj) return;
+      if (!pc || !peerObj) {
+        console.warn('[P2P Offer] Omitiendo oferta hacia', remotePeerId, { hasPc: Boolean(pc), hasPeerObj: Boolean(peerObj) });
+        return;
+      }
       if (pc.signalingState !== 'stable' || peerObj.isNegotiating) {
+        console.warn('[P2P Offer] Encolando oferta pendiente hacia', remotePeerId, { signalingState: pc.signalingState, isNegotiating: Boolean(peerObj.isNegotiating) });
         peerObj.pendingOffer = true;
         return;
       }
@@ -14334,6 +14343,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
             isSharingScreen: isSharingScreen
           }
         });
+        console.log('[P2P Offer] WEBRTC_OFFER enviada a', remotePeerId, { offerId, transceivers: pc.getTransceivers().length });
       } catch (e) {
         console.warn('[P2P] Error creando oferta:', e);
       } finally {

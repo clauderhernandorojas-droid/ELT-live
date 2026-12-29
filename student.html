@@ -14190,11 +14190,22 @@
                 otherPrimary.id = `webrtc_audio_${remotePeerId}_alt_${Date.now()}`;
               }
               p2pAudioEl.id = `webrtc_audio_${remotePeerId}`;
-            } else if (!p2pAudioEl.id || p2pAudioEl.id === `webrtc_audio_${remotePeerId}`) {
-              p2pAudioEl.id = desiredId;
+              p2pAudioEl.dataset.p2pTrackRole = 'voice';
+              p2pAudioEl.muted = false;
+              p2pAudioEl.volume = 1.0;
+            } else {
+              if (!p2pAudioEl.id || p2pAudioEl.id === `webrtc_audio_${remotePeerId}`) {
+                p2pAudioEl.id = desiredId;
+              }
+              p2pAudioEl.dataset.p2pTrackRole = 'screen';
+              const isMutedScreen = typeof screenShareAudioMuted !== 'undefined' ? Boolean(screenShareAudioMuted) : false;
+              const targetScreenVol = typeof screenShareAudioVolumeState === 'number' ? screenShareAudioVolumeState : 1.0;
+              p2pAudioEl.muted = isMutedScreen || targetScreenVol <= 0;
+              p2pAudioEl.volume = isMutedScreen ? 0 : targetScreenVol;
+              if (typeof updateScreenShareAudioUI === 'function') {
+                updateScreenShareAudioUI(p2pAudioEl.muted, targetScreenVol);
+              }
             }
-            p2pAudioEl.muted = false;
-            p2pAudioEl.volume = 1.0;
             const currentSrcTrack = (p2pAudioEl.srcObject && typeof p2pAudioEl.srcObject.getAudioTracks === 'function')
               ? p2pAudioEl.srcObject.getAudioTracks()[0]
               : null;
@@ -15063,8 +15074,13 @@
       try {
         const audioEls = document.querySelectorAll('audio[data-p2p-peer], audio[data-livekit-participant]');
         audioEls.forEach(el => {
-          el.muted = false;
-          el.volume = 1.0;
+          if (el.dataset && el.dataset.p2pTrackRole === 'screen') {
+            el.muted = Boolean(screenShareAudioMuted);
+            el.volume = screenShareAudioMuted ? 0 : (typeof screenShareAudioVolumeState === 'number' ? screenShareAudioVolumeState : 1.0);
+          } else {
+            el.muted = false;
+            el.volume = 1.0;
+          }
           if (typeof applyAudioOutputDevice === 'function') applyAudioOutputDevice(el);
           const p = el.play();
           if (p && typeof p.then === 'function') {
@@ -15135,13 +15151,21 @@
         if (stageLabel) {
           stageLabel.textContent = `🖥️ ${sharerName} está compartiendo pantalla`;
         }
-        if (currentVideoMode === 'p2p' && sharingPeer && sharingPeer.stream && stageVideo.srcObject !== sharingPeer.stream) {
-          stageVideo.srcObject = sharingPeer.stream;
-          stageVideo.muted = false;
-          stageVideo.setAttribute('playsinline', '');
-          stageVideo.setAttribute('webkit-playsinline', '');
-          stageVideo.setAttribute('autoplay', '');
+        if (currentVideoMode === 'p2p' && sharingPeer && sharingPeer.stream) {
+          if (stageVideo.srcObject !== sharingPeer.stream) {
+            stageVideo.srcObject = sharingPeer.stream;
+            stageVideo.setAttribute('playsinline', '');
+            stageVideo.setAttribute('webkit-playsinline', '');
+            stageVideo.setAttribute('autoplay', '');
+          }
+          // Mantener stageVideo silenciado en P2P: la voz y el audio del sistema se reproducen en sus <audio> dedicados sin duplicar ni generar eco
+          stageVideo.muted = true;
+          stageVideo.setAttribute('muted', '');
           stageVideo.play().catch(() => {});
+          const secAudios = getRemoteScreenShareSecondaryAudioElements();
+          if (secAudios.length > 0 && typeof applyScreenShareAudioSettings === 'function') {
+            applyScreenShareAudioSettings(screenShareAudioMuted, screenShareAudioVolumeState);
+          }
         }
         if (stopStageBtn) {
           stopStageBtn.classList.add('hidden');
@@ -15165,7 +15189,48 @@
       if (typeof syncVideoGalleryMode === 'function') syncVideoGalleryMode();
     }
 
-    let lastScreenShareVolume = 0.8;
+    let lastScreenShareVolume = 1.0;
+    let screenShareAudioMuted = false;
+    let screenShareAudioVolumeState = 1.0;
+
+    function getRemoteScreenShareSecondaryAudioElements() {
+      const sharingPeerId = Object.keys(webrtcPeers).find(pid => webrtcPeers[pid] && webrtcPeers[pid].isSharingScreen) || null;
+      const selector = sharingPeerId ? `audio[data-p2p-peer="${sharingPeerId}"]` : 'audio[data-p2p-peer]';
+      return Array.from(document.querySelectorAll(selector)).filter(el => {
+        const pid = el.getAttribute('data-p2p-peer') || '';
+        const isPrimaryVoice = el.id === `webrtc_audio_${pid}` || el.dataset.p2pTrackRole === 'voice';
+        return !isPrimaryVoice;
+      });
+    }
+
+    function applyScreenShareAudioSettings(isMuted, volume) {
+      const clampedVol = Math.min(1, Math.max(0, Number.isFinite(volume) ? volume : 1.0));
+      screenShareAudioMuted = Boolean(isMuted) || clampedVol <= 0;
+      if (clampedVol > 0) {
+        screenShareAudioVolumeState = clampedVol;
+        lastScreenShareVolume = clampedVol;
+      }
+      const stageVideo = document.getElementById('remoteScreenShareVideo');
+      const secAudios = getRemoteScreenShareSecondaryAudioElements();
+      if (secAudios.length > 0) {
+        // Controlar únicamente el <audio> secundario de pantalla compartida sin tocar la voz principal del profesor
+        secAudios.forEach(el => {
+          el.muted = screenShareAudioMuted;
+          el.volume = screenShareAudioMuted ? 0 : screenShareAudioVolumeState;
+          if (!screenShareAudioMuted) {
+            el.play().catch(() => {});
+          }
+        });
+        if (stageVideo) {
+          stageVideo.muted = true;
+          stageVideo.setAttribute('muted', '');
+        }
+      } else if (stageVideo && currentVideoMode !== 'p2p') {
+        stageVideo.muted = screenShareAudioMuted;
+        stageVideo.volume = screenShareAudioMuted ? 0 : screenShareAudioVolumeState;
+      }
+      updateScreenShareAudioUI(screenShareAudioMuted, screenShareAudioVolumeState);
+    }
 
     function updateScreenShareAudioUI(isMuted, volume) {
       const icon = document.getElementById('screenShareAudioIcon');
@@ -15189,37 +15254,24 @@
     }
 
     document.getElementById('btnToggleScreenShareAudio')?.addEventListener('click', () => {
-      const stageVideo = document.getElementById('remoteScreenShareVideo');
       const slider = document.getElementById('screenShareAudioVolume');
-      if (!stageVideo) return;
-      if (stageVideo.muted || stageVideo.volume === 0) {
+      if (screenShareAudioMuted || screenShareAudioVolumeState === 0) {
         const targetVol = lastScreenShareVolume > 0 ? lastScreenShareVolume : 0.8;
-        stageVideo.muted = false;
-        stageVideo.volume = targetVol;
         if (slider) slider.value = targetVol;
-        updateScreenShareAudioUI(false, targetVol);
+        applyScreenShareAudioSettings(false, targetVol);
       } else {
-        lastScreenShareVolume = stageVideo.volume || 0.8;
-        stageVideo.muted = true;
-        stageVideo.volume = 0;
+        lastScreenShareVolume = screenShareAudioVolumeState > 0 ? screenShareAudioVolumeState : 0.8;
         if (slider) slider.value = 0;
-        updateScreenShareAudioUI(true, 0);
+        applyScreenShareAudioSettings(true, 0);
       }
     });
 
     document.getElementById('screenShareAudioVolume')?.addEventListener('input', (e) => {
-      const stageVideo = document.getElementById('remoteScreenShareVideo');
-      if (!stageVideo) return;
       const val = parseFloat(e.target.value) || 0;
       if (val > 0) {
-        stageVideo.muted = false;
-        stageVideo.volume = val;
-        lastScreenShareVolume = val;
-        updateScreenShareAudioUI(false, val);
+        applyScreenShareAudioSettings(false, val);
       } else {
-        stageVideo.muted = true;
-        stageVideo.volume = 0;
-        updateScreenShareAudioUI(true, 0);
+        applyScreenShareAudioSettings(true, 0);
       }
     });
 

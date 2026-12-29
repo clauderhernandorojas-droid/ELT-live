@@ -6764,6 +6764,7 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
           if (err2 && (err2.name === 'NotAllowedError' || err2.name === 'AbortError')) {
             throw err2;
           }
+          console.warn('[P2P Screen] Fallback a audio: false:', err2);
           stream = await navigator.mediaDevices.getDisplayMedia({
             video: true,
             audio: false
@@ -10360,8 +10361,6 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
       e.preventDefault();
       e.stopPropagation();
       const selectedTxt = zmChatInput.value.slice(zmChatInput.selectionStart, zmChatInput.selectionEnd);
-      openZoomContextMenu(e.clientX, e.clientY, {
-        source: 'chat-input',
         text: selectedTxt || zmChatInput.value
       });
     });
@@ -14441,23 +14440,53 @@ const titleLabel = document.getElementById('liveSessionTitleLabel');
         stopP2PScreenShare();
       };
 
+      console.log('[P2P Screen] Tracks capturados en Host:', {
+        video: screenStream.getVideoTracks().length,
+        audio: screenStream.getAudioTracks().length,
+        hasProcessedAudio: Boolean(screenAudioTrack)
+      });
+
+      let needsScreenRenegotiation = false;
       for (const remotePeerId of Object.keys(webrtcPeers)) {
         const peerObj = webrtcPeers[remotePeerId];
         if (!peerObj) continue;
+        const hadVideoTrack = Boolean(peerObj.videoSender && peerObj.videoSender.track);
+        let needsRenegotiation = !hadVideoTrack;
         if (peerObj.videoSender) {
-          try { await peerObj.videoSender.replaceTrack(screenVideoTrack); } catch (e) {}
+          try { await peerObj.videoSender.replaceTrack(screenVideoTrack); } catch (e) {
+            console.warn('[P2P Screen] Error en videoSender.replaceTrack:', e);
+          }
+        } else {
+          needsRenegotiation = true;
         }
         if (screenAudioTrack && peerObj.pc) {
           if (peerObj.screenAudioSender) {
-            try { await peerObj.screenAudioSender.replaceTrack(screenAudioTrack); } catch (e) {}
+            try { await peerObj.screenAudioSender.replaceTrack(screenAudioTrack); } catch (e) {
+              console.warn('[P2P Screen] Error en screenAudioSender.replaceTrack:', e);
+            }
           } else {
-            try { peerObj.screenAudioSender = peerObj.pc.addTrack(screenAudioTrack, screenStream); } catch (e) {}
+            try {
+              peerObj.screenAudioSender = peerObj.pc.addTrack(screenAudioTrack, screenStream);
+              needsRenegotiation = true;
+            } catch (e) {
+              console.warn('[P2P Screen] Error en pc.addTrack(screenAudioTrack):', e);
+            }
           }
         }
+        if (needsRenegotiation) needsScreenRenegotiation = true;
       }
-      try { await refreshAllP2PBitrateProfiles(); } catch (e) {}
+      try { await refreshAllP2PBitrateProfiles(); } catch (e) {
+        console.warn('[P2P Screen] Error en refreshAllP2PBitrateProfiles:', e);
+      }
       if (typeof syncP2PTracksToAllPeers === 'function') {
-        try { await syncP2PTracksToAllPeers(); } catch (e) {}
+        if (needsScreenRenegotiation) {
+          console.log('[P2P Screen] Renegociando pantalla/audio saliente hacia estudiantes...');
+        }
+        try {
+          await syncP2PTracksToAllPeers(needsScreenRenegotiation ? { forceRenegotiate: true } : undefined);
+        } catch (e) {
+          console.warn('[P2P Screen] Error en syncP2PTracksToAllPeers:', e);
+        }
       }
 
       updateShareButtonUI();

@@ -2250,9 +2250,32 @@
     let activeSyncTimer = null;
     let lastAppliedSubStateKey = '';
 
-    function applyStudentDeckSubState(targetSlide, subState) {
+    function applyStudentDeckSubState(targetSlide, subState, opts = {}) {
       if (!subState || typeof subState !== 'object' || !studentFrame) return;
-      const key = `${targetSlide || ''}:${JSON.stringify(subState)}`;
+      const isGuided = typeof opts.teacherGuidedMode === 'boolean'
+        ? opts.teacherGuidedMode
+        : Boolean(window.__isStudentTeacherGuidedMode);
+      const isHeartbeat = Boolean(opts.isHeartbeat);
+
+      // Respetar Práctica Libre vs. Guiando clase: fuera de modo guiado, no pisar el estado de flashcards del alumno
+      const effectiveSubState = {};
+      if (subState.turnIndex !== undefined) effectiveSubState.turnIndex = subState.turnIndex;
+      if (subState.turnAnswerRevealed !== undefined) effectiveSubState.turnAnswerRevealed = subState.turnAnswerRevealed;
+      if (subState.openTalkRevealedCount !== undefined) effectiveSubState.openTalkRevealedCount = subState.openTalkRevealedCount;
+      if (isGuided) {
+        if (typeof subState.flashcardIndex === 'number' && Number.isFinite(subState.flashcardIndex)) {
+          effectiveSubState.flashcardIndex = subState.flashcardIndex;
+        }
+        if (typeof subState.flashcardFlipped === 'boolean') {
+          effectiveSubState.flashcardFlipped = subState.flashcardFlipped;
+        }
+      } else if (isHeartbeat) {
+        // En latidos durante Práctica Libre, no sobreescribir el estado interactivo local del alumno
+        return;
+      }
+
+      if (Object.keys(effectiveSubState).length === 0) return;
+      const key = `${targetSlide || ''}:${isGuided ? 'g' : 'f'}:${JSON.stringify(effectiveSubState)}`;
       if (key === lastAppliedSubStateKey) return;
       try {
         const win = studentFrame.contentWindow;
@@ -2260,13 +2283,13 @@
         window.isSyntheticTeacherAction = true;
         try {
           if (typeof win.setDeckState === 'function') {
-            win.setDeckState(Object.assign({ currentSlide: targetSlide }, subState));
+            win.setDeckState(Object.assign({ currentSlide: targetSlide }, effectiveSubState));
             lastAppliedSubStateKey = key;
           } else if (typeof win.goToSlide === 'function') {
-            win.goToSlide(targetSlide, subState);
+            win.goToSlide(targetSlide, effectiveSubState);
             lastAppliedSubStateKey = key;
           } else if (typeof win.show === 'function') {
-            win.show((Number(targetSlide) || 1) - 1, subState);
+            win.show((Number(targetSlide) || 1) - 1, effectiveSubState);
             lastAppliedSubStateKey = key;
           }
         } finally {
@@ -2305,13 +2328,13 @@
       } catch (e) {}
     }
 
-    function syncStudentToSlide(target, subState, optionalItemsExpanded) {
+    function syncStudentToSlide(target, subState, optionalItemsExpanded, syncOpts = {}) {
       if (!target) return;
       const currentDetected = getStudentSlideNumber();
       if (assignedSlide === target && currentDetected === target && !activeSyncTimer) {
         // Ya estamos en la diapositiva asignada: sincronizar solo sub-pasos internos y estado de ítems opcionales sin resetear scroll/srcdoc
         if (subState && typeof subState === 'object') {
-          applyStudentDeckSubState(target, subState);
+          applyStudentDeckSubState(target, subState, syncOpts);
         }
         if (typeof optionalItemsExpanded === 'boolean') {
           applyStudentOptionalItemsState(optionalItemsExpanded);
@@ -2820,13 +2843,31 @@
             const txt = (clickable.textContent || '').trim().toLowerCase();
             const action = (clickable.getAttribute?.('data-action') || '').toLowerCase();
 
-            const isSlideNav = id.includes('next') || id.includes('prev') ||
+            const isExplicitSlideControl =
+              id === 'nextbtn' || id === 'prevbtn' || id === 'btnnext' || id === 'btnprev' ||
+              id === 'slide-next' || id === 'slide-prev' ||
+              cls.includes('slide-nav') || cls.includes('deck-nav') ||
+              cls.includes('swiper-button-next') || cls.includes('swiper-button-prev') ||
+              cls.includes('slick-next') || cls.includes('slick-prev') ||
+              cls.includes('carousel-control-next') || cls.includes('carousel-control-prev') ||
+              Boolean(clickable.closest && clickable.closest('.slide-nav, .deck-nav, .navigation-controls, .deck-footer, .lesson-footer, nav, [role="navigation"]'));
+
+            const isFlashcardControl = !isExplicitSlideControl && (
+              id.startsWith('fc-') ||
+              cls.includes('fc-') ||
+              cls.includes('flashcard') ||
+              Boolean(clickable.closest && clickable.closest('[data-flashcards], .flashcard-deck, .flashcard-controls, .flashcards-container, #flashcards, #flashcard-deck'))
+            );
+
+            const isSlideNav = isExplicitSlideControl ||
+              id.includes('next') || id.includes('prev') ||
               cls.includes('next') || cls.includes('prev') ||
               action === 'next' || action === 'prev' ||
               txt === 'next' || txt === 'prev' || txt === 'next →' || txt === '← prev' ||
               txt === '>' || txt === '<' || txt === '»' || txt === '«';
 
-            const isExerciseAction = txt.includes('check') || txt.includes('comprobar') ||
+            const isExerciseAction = isFlashcardControl ||
+              txt.includes('check') || txt.includes('comprobar') ||
               txt.includes('verify') || txt.includes('verificar') ||
               txt.includes('reset') || txt.includes('reiniciar') ||
               txt.includes('play') || txt.includes('audio') || txt.includes('escuchar') ||
@@ -3381,6 +3422,13 @@
       if (!rawHtml) return '';
       // Eliminar literal "\n" suelto y atributo sandbox de los iframes internos
       let prepared = stripStrayLiteralNewlinesFromHtml(rawHtml).replace(/\ssandbox\s*=\s*(?:"[^"]*"|'[^']*')/gi, '');
+      // Sanear atributos inválidos height="auto" / width="auto" únicamente en etiquetas <svg ...> sin tocar style="..."
+      prepared = prepared.replace(/<svg\b([^>]*)>/gi, (match, attrs) => {
+        const cleanedAttrs = attrs
+          .replace(/(^|\s)(?:height|width)\s*=\s*(?:"auto"|'auto')(?=\s|$|\/)/gi, '$1')
+          .replace(/\s{2,}/g, ' ');
+        return `<svg${cleanedAttrs}>`;
+      });
 
       // Interceptor de srcdoc para inyectar automáticamente el puente en cada diapositiva cargada
       const srcdocInterceptor = `
@@ -4275,6 +4323,7 @@
         const shield = document.getElementById('studentTeacherGuidedShield');
         const pill = document.getElementById('studentTeacherGuidedPill');
         const isGuided = Boolean(active);
+        window.__isStudentTeacherGuidedMode = isGuided;
         if (shield) shield.classList.toggle('hidden', !isGuided);
         if (pill) pill.classList.toggle('hidden', !isGuided);
         if (!isGuided) {
@@ -4506,10 +4555,13 @@
 
       myChannel.on('broadcast', { event: 'SYNC_SLIDE_NUMBER' }, ({ payload }) => {
         if (!isAdmittedToClass) return;
-        syncStudentToSlide(payload.targetSlide, payload.subState, payload.optionalItemsExpanded);
         if (typeof payload?.teacherGuidedMode === 'boolean') {
           applyTeacherGuidedModeUI(payload.teacherGuidedMode);
         }
+        syncStudentToSlide(payload.targetSlide, payload.subState, payload.optionalItemsExpanded, {
+          isHeartbeat: Boolean(payload?.isHeartbeat),
+          teacherGuidedMode: typeof payload?.teacherGuidedMode === 'boolean' ? payload.teacherGuidedMode : Boolean(window.__isStudentTeacherGuidedMode)
+        });
         if (payload?.lessonTheme === 'day' || payload?.lessonTheme === 'night') {
           if (payload.lessonTheme !== currentStudentLessonTheme) {
             applyStudentLessonTheme(payload.lessonTheme);

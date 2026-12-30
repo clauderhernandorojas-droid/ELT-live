@@ -2211,11 +2211,18 @@
         if (rootWin && typeof rootWin.getDeckState === 'function') {
           const st = rootWin.getDeckState();
           if (st && typeof st === 'object') {
-            return {
+            const out = {
               turnIndex: Number(st.turnIndex) || 0,
               turnAnswerRevealed: Boolean(st.turnAnswerRevealed),
               openTalkRevealedCount: Number(st.openTalkRevealedCount) || 0
             };
+            if (typeof st.flashcardIndex === 'number' && Number.isFinite(st.flashcardIndex)) {
+              out.flashcardIndex = st.flashcardIndex;
+            }
+            if (typeof st.flashcardFlipped === 'boolean') {
+              out.flashcardFlipped = st.flashcardFlipped;
+            }
+            return out;
           }
         }
       } catch (e) {}

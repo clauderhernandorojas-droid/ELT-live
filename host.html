@@ -2222,6 +2222,9 @@
             if (typeof st.flashcardFlipped === 'boolean') {
               out.flashcardFlipped = st.flashcardFlipped;
             }
+            if (st.flashcardDirection === 'def-first' || st.flashcardDirection === 'term-first') {
+              out.flashcardDirection = st.flashcardDirection;
+            }
             return out;
           }
         }

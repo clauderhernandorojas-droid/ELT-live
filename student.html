@@ -2269,6 +2269,9 @@
         if (typeof subState.flashcardFlipped === 'boolean') {
           effectiveSubState.flashcardFlipped = subState.flashcardFlipped;
         }
+        if (subState.flashcardDirection === 'def-first' || subState.flashcardDirection === 'term-first') {
+          effectiveSubState.flashcardDirection = subState.flashcardDirection;
+        }
       } else if (isHeartbeat) {
         // En latidos durante Práctica Libre, no sobreescribir el estado interactivo local del alumno
         return;
